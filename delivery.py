@@ -1,5 +1,6 @@
 """Bounded discovery lookup and durable, at-least-once metadata delivery."""
 import json
+import uuid
 import logging
 import os
 import queue
@@ -17,6 +18,8 @@ class Delivery:
         self.base = endpoint.rstrip("/")
         self.directory = directory
         self.metrics = metrics
+        self.token = os.getenv("TORRENT_CLAIM_TOKEN", "")
+        self.busy = TTLCache(maxsize=8192, ttl=30)
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, "outbox.sqlite3")
         self.inbox = queue.Queue(2048)
@@ -39,7 +42,7 @@ class Delivery:
                        (payload["info_hash"], json.dumps(payload), data))
 
     def submit(self, key, priority):
-        if key in self.known:
+        if key in self.known or key in self.busy:
             return
         if key in self.waiting:
             self.waiting[key] = max(priority, self.waiting[key])
@@ -57,7 +60,10 @@ class Delivery:
             except queue.Empty:
                 break
             priority = self.waiting.pop(key)
-            if known:
+            if known == "busy":
+                self.busy[key] = True
+                self.metrics.record("claim_busy")
+            elif known:
                 self.known[key] = True
                 self.metrics.record("lookup_skip")
             else:
@@ -77,6 +83,25 @@ class Delivery:
                 self.metrics.record("lookup_error")
         return pending
 
+    def coordinate(self, http, keys):
+        if not self.token:
+            return self.lookup(http, keys), set()
+        # Unique per request so re-announces cannot renew a stale lease.
+        try:
+            response = http.post(self.base + "/claim", timeout=4, allow_redirects=False,
+                                 headers={"Authorization": "Bearer " + self.token},
+                                 json={"owner": uuid.uuid4().hex, "info_hashes": keys})
+            response.raise_for_status()
+            result = response.json()
+            known = set(result["existing"])
+            won = set(result["claimed"])
+            if not won <= set(keys) or known & won:
+                raise ValueError("inconsistent lease response")
+            return known, set(keys) - known - won
+        except (requests.RequestException, KeyError, ValueError, TypeError):
+            self.metrics.record("lookup_error")
+            return set(), set(keys)
+
     def lookup_loop(self):
         http = requests.Session()
         while True:
@@ -88,12 +113,21 @@ class Delivery:
                 except queue.Empty:
                     break
             try:
-                known = self.lookup(http, keys)
+                if self.token:
+                    with closing(sqlite3.connect(self.path)) as db:
+                        marks = ",".join("?" for _ in keys)
+                        pending = {r[0] for r in db.execute(
+                            f"SELECT hash FROM pending WHERE hash IN ({marks})", keys)}
+                else:
+                    pending = set()
+                remaining = [k for k in keys if k not in pending]
+                known, busy = self.coordinate(http, remaining) if remaining else (set(), set())
+                busy.update(pending)
             except sqlite3.Error:
                 self.metrics.record("lookup_error")
-                known = set()
+                known, busy = set(), set(keys)
             for key in keys:
-                self.results.put((key, key in known))
+                self.results.put((key, "busy" if key in busy else key in known))
 
     def flush(self, http):
         with closing(sqlite3.connect(self.path)) as db:

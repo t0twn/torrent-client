@@ -53,7 +53,7 @@ class PipelineTests(unittest.TestCase):
         m.record("created", 3)
         m.record("skipped")
         m.record(None)
-        self.assertEqual(m.consume(), dict(created=3, skipped=1, failed=1, lookup_skip=0, lookup_error=0, lookup_drop=0, duplicate_ratio=.25))
+        self.assertEqual(m.consume(), dict(created=3, skipped=1, failed=1, lookup_skip=0, lookup_error=0, claim_busy=0, lookup_drop=0, duplicate_ratio=.25))
         self.assertEqual(m.consume()["created"], 0)
         q = SniffScheduler(SniffSchedulerConfig())
         q.on_announce("a", now=1)
@@ -145,3 +145,26 @@ class PipelineTests(unittest.TestCase):
             s.receive(Live(), 603)
             s.tick(session, 604)
             self.assertEqual(session.dht_sample_infohashes.call_count, 2)
+
+    @patch.dict(os.environ, {"TORRENT_CLAIM_TOKEN": "secret"})
+    def test_coordination_fails_closed(self):
+        from unittest.mock import Mock
+        from requests import Timeout
+        with tempfile.TemporaryDirectory() as path:
+            out = app.Delivery("https://example.invalid/api/torrents", path, app.StorageMetrics())
+            http = Mock()
+            keys = ["a"*40, "b"*40, "c"*40]
+            http.post.return_value.json.return_value = dict(existing=keys[:1], claimed=keys[1:2])
+            self.assertEqual(out.coordinate(http, keys), ({keys[0]}, {keys[2]}))
+            http.post.side_effect = Timeout()
+            self.assertEqual(out.coordinate(http, keys), (set(), set(keys)))
+
+    def test_libtorrent_capacity(self):
+        from types import SimpleNamespace
+        options = SimpleNamespace(enable_dht=True, listen_interface="127.0.0.1", port=0,
+                                  max_download_rate=0, max_upload_rate=0, outgoing_interface="",
+                                  proxy_host="", download_mode=False)
+        with patch.object(app, "OPTIONS", options, create=True), patch.dict(os.environ, SNIFF_MAX_IN_FLIGHT="12"):
+            self.assertEqual(app.init_settings()["active_downloads"], 12)
+            options.download_mode = True
+            self.assertNotIn("active_downloads", app.init_settings())

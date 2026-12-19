@@ -59,7 +59,7 @@ Supported environment settings are:
 
 ## Sniff-mode scheduler
 
-When running in sniff mode (the default, no command-line torrents), the process listens to DHT `announce_peer` messages and opportunistically fetches metadata to cache as `.torrent` files. A bounded scheduler sits between the announce alert and `session.async_add_torrent` so a burst of unique hashes cannot saturate the libtorrent session or the metadata persistence pipeline.
+When running in sniff mode (the default, no command-line torrents), the process uses incoming DHT `announce_peer`, `get_peers` and BEP 51 samples and opportunistically fetches metadata to cache as `.torrent` files. A bounded scheduler sits between the announce alert and `session.async_add_torrent` so a burst of unique hashes cannot saturate the libtorrent session or the metadata persistence pipeline.
 
 The scheduler is disabled in download mode. The `.torrent` cache, `TORRENTS` TTL, `LIVE_HANDLES`, and the session upload/download rate flags all continue to work unchanged.
 
@@ -88,6 +88,13 @@ Supported scheduler environment settings:
 
 All values must be positive. Invalid values fail fast at startup with a clear error message.
 
+### Deployment and coordination
+
+1. Deploy torrent-web first. Run `python app.py --init-db` there using its configured database to create the lease table. Existing torrent rows are retained.
+2. Use a separate persistent `TORRENT_DIR` per client (Compose mounts /app/torrent). Keep `TORRENT_STORAGE_ENDPOINT` pointed at the single-item URL ending in /api/torrents. The client appends /exists and /bulk. A failed existence check allows local scheduling. Bulk failures retry individually with delays from 2 seconds to 1 hour. Monitor outbox.sqlite3 disk usage during outages. Old cache entries remain until normal cleanup.
+3. Optional coordinated mode requires the same strong `TORRENT_CLAIM_TOKEN` in both services over HTTPS. With no token the client uses existence checks only. With a token, lease errors block new remote work. Claims expire after 240 seconds, including queue wait. Keep queue wait plus acquisition below this when tuning. A crashed worker's tasks become eligible again on rediscovery. There is no renewal for delayed or missing handles, so duplicate work remains possible.
+4. `SNIFF_SAMPLE_INTERVAL` sets BEP 51 request spacing (15 seconds by default, 5 minimum, 0 disables). Check bandwidth when enabling on multiple hosts. Restore previous resource limits with SNIFF_MAX_IN_FLIGHT=4 and SNIFF_MAX_STARTS_PER_SECOND=1. Do not delete the outbox when rolling back.
+
 ### Diagnostics
 
 Every `SNIFF_DIAGNOSTICS_INTERVAL` seconds, the alert loop logs a single aggregate line prefixed with `sniff-scheduler`. Each field is a per-window counter:
@@ -108,16 +115,16 @@ sniff-scheduler announce_peer_received=142 announce_peer_invalid=0
 
 Info-hashes are never included in the periodic `sniff-scheduler` diagnostic line or used as metric labels. All scheduler logging in the sniff path is hash-agnostic. Other operational log lines in the process (e.g. `persist_torrent_metadata` success/failure, resume data failures) are also hash-free in sniff mode; any per-hash log lines come from non-sniff paths (download-mode resume data, management API) and are not emitted during pure sniff-mode operation.
 
-`announce_peer_received` counts valid DHT `announce_peer` messages after decode and info-hash extraction. `announce_peer_invalid` counts only packets that failed decode or whose info-hash field was missing/unparsable; well-formed DHT queries that are not `announce_peer` are silently ignored (they are normal DHT traffic, not announces). The scheduler's skip / drop counters cover every non-admitted announce; the sum of all skip, drop, and admitted counters equals `announce_peer_received` minus `announce_peer_invalid` minus `skip_cached_file`.
+The legacy `announce_peer_received` field counts candidates reaching the scheduler across all sources, after any remote filtering. Native incoming alerts supply the announcing IP and effective port. Public endpoints are retained for at most 180 seconds. Queue priority favors multiple peers, then announces, BEP 51 and lookups. Waiting increases priority.
 
-### Baseline procedure
+`avg_acquisition_ms` covers successful acquisitions. `timeout_ratio` is timeouts divided by successes, missing metadata and timeouts in the window. Remote `persist_success` means durable SQLite enqueue. Use `sniff-storage` for confirmed `created`, `skipped`, `duplicate_ratio`, failed attempts, lookup skips, overload drops, lookup errors and busy leases.
 
 These counters are the supported way to attribute sniff-mode load. To measure a baseline:
 
 1. Start the process in sniff mode with the default configuration.
 2. Let it run for at least `SNIFF_DIAGNOSTICS_INTERVAL` seconds.
 3. Collect consecutive `sniff-scheduler` log lines.
-4. Compare `admitted_started` (new metadata acquisitions the scheduler launched) against the host or container RX/TX bytes from `ss`, `ip -s link`, or cgroup counters over the same window. Do **not** treat `announce_peer_received` as network bytes; it counts DHT query messages observed by libtorrent's alert path, not total NIC traffic. The scheduler does not measure DHT byte volume; DHT and metadata/peer traffic are distinct. `announce_peer_received` is a message count; `admitted_started` is a metadata-acquisition count; neither is the host's total byte count.
+4. Compare `add_started` (including promoted tasks), `metadata_success`, and confirmed `created` per hour against host RX/TX. No DHT counter measures network bytes.
 5. If a specific host/container network cap is required, enforce it at the deployment layer (cgroup, iptables, orchestrator limit). The scheduler does not measure or enforce total NIC bytes.
 
 Report any measured baseline only if actually measured; otherwise document that the production cause of high traffic remains unproven and reproduce with the diagnostic counters above. **No production traffic measurement was performed as part of this PR**; the counters and baseline procedure are the mechanism by which an operator can measure their own deployment.
@@ -171,7 +178,7 @@ The scheduler does not enforce a byte budget itself; the counters above provide 
 
 - **Measurement point.** Use host / container network counters: `ip -s link` on the host NIC, or the orchestrator's pod/container network accounting (Kubernetes `container_network_receive_bytes_total` / `container_network_transmit_bytes_total` via cAdvisor, or the cloud provider's per-instance network metrics). cgroup v2 does not currently expose per-cgroup network byte counters — `io.stat` measures block I/O and `memory.current` measures memory, neither of which is network traffic. Do not derive bytes from `announce_peer_received` or `admitted_started`.
 - **Window.** Rolling 1-hour and 24-hour windows evaluated in the alert loop's diagnostics tick. The scheduler records `admitted_started` per window; the deployment layer records bytes per window.
-- **Stopping new starts.** When the rolling window exceeds the configured budget, a future flag could set `SNIFF_MAX_STARTS_PER_SECOND=4.0` and let in-flight acquisitions finish naturally. In-flight tasks at that point are **not** aborted: they complete normally and their results are still persisted.
+- **Stopping new starts.** When the rolling window exceeds the configured budget, a future flag could set `SNIFF_MAX_STARTS_PER_SECOND=0` and let in-flight acquisitions finish naturally. In-flight tasks at that point are **not** aborted: they complete normally and their results are still persisted.
 - **Restart continuity.** Budget counters are not durable. After restart, the window resets. The `.torrent` cache continues to suppress reacquisition of cached hashes regardless of budget.
 - **Overage recording.** Each window that exceeds its budget emits a one-line `sniff-budget` log with the measured value, the limit, and the window length. No automatic enforcement occurs in this release.
 - **No production baseline.** This policy is unvalidated against production traffic. Operators should measure with the `sniff-scheduler` counters and host RX/TX counters for at least 24 hours before setting limits.

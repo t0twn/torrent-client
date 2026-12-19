@@ -513,8 +513,11 @@ class CooldownRegistry:
         self._entries.pop(info_hash, None)
 
     def _evict_expired(self, now: float) -> None:
-        expired = [h for h, e in self._entries.items() if e.expires_at <= now]
-        for h in expired:
+        # Uniform TTL and reinsertion on update keep expiry order monotonic.
+        while self._entries:
+            h = next(iter(self._entries))
+            if self._entries[h].expires_at > now:
+                break
             del self._entries[h]
             self.diagnostics.cooldown_entries_evicted += 1
             self.evicted_hashes.append(h)
@@ -1436,7 +1439,7 @@ class SniffScheduler:
     def _sweep_orphan_cooldowns(self) -> None:
         """Remove COOLDOWN candidates whose registry entry is gone.
 
-        Called at the start of on_announce and tick so memory stays
+        Called at the start of tick so memory stays
         bounded even when the cooldown registry evicts entries.
         """
 

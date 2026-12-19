@@ -361,7 +361,7 @@ def assemble_torrent_db_object(torrent_info):
 class StorageMetrics:
     def __init__(self):
         self.lock = threading.Lock()
-        self.counts = dict(created=0, skipped=0, failed=0, lookup_skip=0, lookup_drop=0, lookup_error=0)
+        self.counts = dict(created=0, skipped=0, failed=0, lookup_skip=0, lookup_drop=0, lookup_error=0, claim_busy=0)
 
     def record(self, status, count=1):
         with self.lock:
@@ -676,6 +676,8 @@ def add_torrent(torrent, *, session=None, registry=None, live_handles=None, opti
         tp.flags |= lt.torrent_flags.duplicate_is_error | lt.torrent_flags.paused
         if not options.download_mode:
             tp.flags |= lt.torrent_flags.upload_mode
+            if reserved_info_hash in PEERS:
+                tp.peers = list(PEERS[reserved_info_hash])
         session.async_add_torrent(tp)
         # Tell the scheduler that async_add_torrent was submitted for this
         # attempt. The timestamp is used to disambiguate stale alerts
@@ -783,6 +785,10 @@ def init_settings():
         'connections_limit': 200,
         'outgoing_interfaces': OPTIONS.outgoing_interface,
     }
+
+    if not getattr(OPTIONS, "download_mode", False):
+        # Match native auto-management to scheduler capacity.
+        settings["active_downloads"] = min(MAX_TORRENTS, max(1, env_int("SNIFF_MAX_IN_FLIGHT", 16)))
 
     if OPTIONS.proxy_host:
         host_port = OPTIONS.proxy_host.split(':', 1)
@@ -1233,8 +1239,12 @@ def connect_source(handle, endpoint):
 def discover(info_hash, priority):
     if (DELIVERY is not None and info_hash not in TORRENTS
             and info_hash not in LIVE_HANDLES
-            and SNIFF_SCHEDULER.state_of(info_hash) is None
+            and SNIFF_SCHEDULER.state_of(info_hash) in (None, CandidateState.COOLDOWN)
+            and not SNIFF_SCHEDULER.cooldowns.is_blocked(info_hash, time.monotonic())
             and not os.path.exists(os.path.join(TORRENT_DIR, info_hash + ".torrent"))):
+        if DELIVERY.token and len(DELIVERY.waiting) + SNIFF_SCHEDULER.queued_count() >= SNIFF_SCHEDULER.config.max_queue_size:
+            STORAGE_METRICS.record("lookup_drop")
+            return
         DELIVERY.submit(info_hash, priority)
         return
     admit(info_hash, priority)
