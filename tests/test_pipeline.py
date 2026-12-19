@@ -134,6 +134,7 @@ class PipelineTests(unittest.TestCase):
                 patch.object(app, "discover") as discover:
             s = app.Sampler(15)
             session = Mock()
+            session.save_state.return_value = {}
             s.receive(Live(), 0)
             s.tick(session, 1)
             self.assertEqual(session.dht_sample_infohashes.call_args.args[0], Sample.endpoint)

@@ -1140,7 +1140,14 @@ class Sampler:
     def tick(self, session, now):
         if now >= self.refresh:
             self.refresh = now + 60
-            session.dht_live_nodes(lt.sha1_hash(os.urandom(20)))
+            # libtorrent stores each local ID followed by the packed address.
+            state = session.save_state().get(b"dht state", {})
+            ids = state.get(b"node-id", [])
+            if not ids:
+                self.refresh = now + 5
+            for raw in ids:
+                if isinstance(raw, bytes) and len(raw) in (20, 24, 36):
+                    session.dht_live_nodes(lt.sha1_hash(raw[:20]))
         if now < self.next_query:
             return
         self.next_query = now + self.interval
