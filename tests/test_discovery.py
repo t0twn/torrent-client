@@ -166,3 +166,42 @@ class Discovery(unittest.TestCase):
                              ("sample",4,2))
         now[0] += 700
         self.assertEqual(pool.observe_hash(key, 3), 3)
+
+    def test_monthly_history_decline_and_recovery(self):
+        import discovery
+        hour = [0]
+        pool = app.NodePool(":memory:", clock=lambda: hour[0]*3600)
+        self.addCleanup(pool.close)
+        sampler = app.Sampler(15, pool)
+        stats = dict(metadata_success=100, metadata_timeout=1, drop_queue_full=0)
+        for i in range(32*24):
+            hour[0] = i
+            storage = dict(created=5 if i>=32*24-3 else 80, skipped=0, failed=0, lookup_drop=0)
+            pool.record_window(storage, stats, sampler)
+        self.assertEqual(pool.db.execute("SELECT count(*) FROM hourly").fetchone()[0], 720)
+        state = discovery.trend(pool.db, 32*86400)
+        self.assertEqual(state, "low_yield")
+        sampler.tune(state, False)
+        self.assertTrue(pool.explore)
+        for _ in range(10):
+            sampler.tune(None, True)
+        self.assertEqual(sampler.interval, 60)
+        for _ in range(10):
+            sampler.tune("stable", False)
+        self.assertFalse(pool.explore)
+        self.assertEqual(sampler.interval, 15)
+        sampler.auto = False
+        sampler.tune("low_yield", True)
+        self.assertEqual(sampler.interval, 15)
+
+    def test_sqlite_fault_keeps_passive_discovery(self):
+        import sqlite3
+        db = Mock()
+        db.observe_hash.side_effect = sqlite3.OperationalError("disk full")
+        with patch.object(app, "HISTORY", db), patch.object(app, "HISTORY_RETRY", 0), \
+                patch.object(app, "DELIVERY", None), patch.object(app, "admit") as admit:
+            app.discover("ab"*20, 2)
+            app.discover("bc"*20, 1)
+            self.assertEqual(admit.call_count, 2)
+            self.assertEqual(db.observe_hash.call_count, 1)
+            db.db.rollback.assert_called_once()

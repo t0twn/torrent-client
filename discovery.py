@@ -13,6 +13,10 @@ class NodePool:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS hourly(
+                hour INTEGER PRIMARY KEY, windows INTEGER, requests INTEGER, responses INTEGER,
+                samples INTEGER, novel INTEGER, created INTEGER, skipped INTEGER, failed INTEGER,
+                acquired INTEGER, timeouts INTEGER, dropped INTEGER);
             CREATE TABLE IF NOT EXISTS observations(
                 hash TEXT PRIMARY KEY, first_seen_at INTEGER, last_seen_at INTEGER,
                 discovery_source TEXT, announce_count INTEGER, unique_peer_count INTEGER,
@@ -40,6 +44,8 @@ class NodePool:
         self.maintenance = 0
         self.commit_at = 0
         self.turn = 0
+        self.checked_hour = None
+        self.explore = False
 
     def observe(self, endpoint, nid):
         ip, port = endpoint
@@ -125,6 +131,8 @@ class NodePool:
     def pick(self, family=None):
         # 40% quality, 30% unseen, 20% undersampled, 10% random.
         strategy = (0, 1, 2, 0, 1, 0, 2, 1, 0, 3)[self.turn % 10]
+        if self.explore and strategy == 0:
+            strategy = 2 if self.turn % 2 else 1
         self.turn += 1
         order = (
             """(n.replies+1.0)/(n.requests+2) * (n.novel+1.0)/(n.samples+2)
@@ -159,3 +167,69 @@ class NodePool:
     def close(self):
         self.db.commit()
         self.db.close()
+
+    def record_window(self, storage, scheduler, sampler):
+        hour = int(self.clock() // 3600) * 3600
+        requests, responses, novel, samples = sampler.window if sampler else (0, 0, 0, 0)
+        self.db.execute("""INSERT INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(hour) DO UPDATE SET
+            windows=windows+1, requests=requests+excluded.requests,
+            responses=responses+excluded.responses, samples=samples+excluded.samples,
+            novel=novel+excluded.novel, created=created+excluded.created,
+            skipped=skipped+excluded.skipped, failed=failed+excluded.failed,
+            acquired=acquired+excluded.acquired, timeouts=timeouts+excluded.timeouts,
+            dropped=dropped+excluded.dropped""",
+            (hour, 1, requests, responses, samples, novel, storage["created"], storage["skipped"],
+             storage["failed"], scheduler["metadata_success"], scheduler["metadata_timeout"],
+             scheduler["drop_queue_full"] + storage["lookup_drop"]))
+        self.db.execute("DELETE FROM hourly WHERE hour<=?", (hour-30*86400,))
+        self.db.commit()
+        if sampler:
+            sampler.window = [0, 0, 0, 0]
+        if hour == self.checked_hour:
+            return None
+        self.checked_hour = hour
+        return trend(self.db, hour)
+
+
+def trend(db, hour):
+    """Require comparable activity before calling a drop in insert yield a decline."""
+    def period(start, end):
+        return db.execute("""SELECT count(*),sum(acquired),sum(created),sum(failed),sum(dropped)
+            FROM hourly WHERE hour>=? AND hour<?""", (start, end)).fetchone()
+    old = period(hour-86400, hour-10800)
+    new = period(hour-10800, hour)
+    if old[0] < 12 or new[0] < 3 or min(old[1], new[1]) < 50 or old[2] < 10:
+        return "insufficient_data"
+    if new[3] > new[1]*.1 or new[4] > new[1]*.25:
+        return "backpressure"
+    if new[2]/new[1] < .5 * old[2]/old[1]:
+        return "low_yield"
+    return "stable"
+
+
+def report():
+    import argparse
+    from pathlib import Path
+    from contextlib import closing
+    import json
+    parser = argparse.ArgumentParser(description="Local DHT discovery report (UTC hours)")
+    parser.add_argument("--hours", type=int, default=24)
+    parser.add_argument("--directory", default=os.getenv("TORRENT_DIR", "./torrent"))
+    args = parser.parse_args()
+    path = (Path(args.directory) / "discovery.sqlite3").resolve()
+    hour = int(time.time()//3600)*3600
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("""SELECT datetime(hour,'unixepoch') AS utc,* FROM hourly
+            WHERE hour>=? ORDER BY hour""", (hour-(max(1,args.hours)-1)*3600,))
+        print(json.dumps(dict(trend=trend(db,hour), hourly=[dict(r) for r in rows],
+            targets=db.execute("SELECT count(*) FROM coverage WHERE visits>0").fetchone()[0],
+            responding_regions=db.execute("SELECT count(*) FROM coverage WHERE replies>0").fetchone()[0],
+            nodes=db.execute("SELECT count(*) FROM nodes").fetchone()[0],
+            likely_recent=db.execute("SELECT count(*) FROM observations WHERE likely_recent=1").fetchone()[0]),
+            indent=2))
+
+
+if __name__ == "__main__":
+    report()

@@ -86,7 +86,7 @@ Supported scheduler environment settings:
 | `SNIFF_MAX_CANDIDATES` | `8192` | Total cap on scheduler candidate records (queued + in-flight + cooldown) |
 | `SNIFF_QUEUE_DROP_COOLDOWN` | `30.0` | Seconds of bounded overload suppression after a queue-full drop |
 
-All values must be positive. Invalid values fail fast at startup with a clear error message.
+The scheduler limits in the table above must be positive. Invalid values fail fast at startup with a clear error message.
 
 ### Deployment and coordination
 
@@ -94,6 +94,34 @@ All values must be positive. Invalid values fail fast at startup with a clear er
 2. Use a separate persistent `TORRENT_DIR` per client (Compose mounts /app/torrent). Keep `TORRENT_STORAGE_ENDPOINT` pointed at the single-item URL ending in /api/torrents. The client appends /exists and /bulk. A failed existence check allows local scheduling. Bulk failures retry individually with delays from 2 seconds to 1 hour. Monitor outbox.sqlite3 disk usage during outages. Old cache entries remain until normal cleanup.
 3. Optional coordinated mode requires the same strong `TORRENT_CLAIM_TOKEN` in both services over HTTPS. With no token the client uses existence checks only. With a token, lease errors block new remote work. Claims expire after 240 seconds, including queue wait. Keep queue wait plus acquisition below this when tuning. A crashed worker's tasks become eligible again on rediscovery. There is no renewal for delayed or missing handles, so duplicate work remains possible.
 4. `SNIFF_SAMPLE_INTERVAL` sets BEP 51 request spacing (15 seconds by default, 5 minimum, 0 disables). Check bandwidth when enabling on multiple hosts. Restore previous resource limits with SNIFF_MAX_IN_FLIGHT=4 and SNIFF_MAX_STARTS_PER_SECOND=1. Do not delete the outbox when rolling back.
+
+### Active discovery and the local report
+
+Use one writable TORRENT_DIR per process. The discovery.sqlite3 database and the upload outbox are separate. Back up live SQLite databases using SQLite backup tools. The discovery database contains public DHT contact addresses and observed hashes. Restrict access to the directory. A discovery DB failure at startup falls back to memory until restart. Runtime SQLite errors pause the history and sampling code for 60 seconds. The outbox still requires writable persistent storage.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| SNIFF_NODE_LIMIT | 50000 | Trim least recently seen contacts each minute. Remove contacts after seven days without sightings. |
+| SNIFF_SAMPLE_INTERVAL | 15 | Initial global spacing in seconds, minimum 5. Zero disables active sampling. |
+| SNIFF_SAMPLE_CONCURRENCY | 4 | Pending requests across both families, clamped to 1–16. |
+| SNIFF_SAMPLE_TIMEOUT | 20 | Request timeout in seconds, minimum 5. Per-node retry backoff is independent. |
+| SNIFF_IPV6 | 0 | Set to 1 to add IPv6 to the sniff-mode wildcard listener. Explicit bindings are retained. Check firewall and UDP reachability for each family. |
+| SNIFF_COORDINATE_REGIONS | 1 | Requires active sampling, remote storage and TORRENT_CLAIM_TOKEN. Run the server schema initialization first to create discovery_workers. |
+| SNIFF_AUTO_TUNE | 1 | Set to 0 for fixed request spacing and the baseline exploration mix. Per-node cooldowns always apply. |
+
+Bootstrap reads the actual local IDs for active address families. Every sample targets a least-recently visited prefix, with randomness in the other 152 bits. A target influences returned neighbors. It does not select the responding node's sample. Selection rotates through quality, new contacts, less sampled regions and random exploration in a 40/30/20/10 mix. A ten-outcome window slows sampling below 30% response rate and shortens spacing above 70% with novel results. Load pressure takes precedence. Spacing stays between five seconds and four times the configured base. No host bandwidth counter is read.
+
+With coordination, workers renew assignments every 30 seconds. After 90 seconds without an assignment they explore independently. Existing claim checks still apply before acquiring metadata. A region is a target preference, not an exclusive partition of hashes.
+
+Run this read-only report inside the client container or from the project directory.
+
+```sh
+uv run python discovery.py --hours 24
+```
+
+The report includes 30 days of UTC hourly counters at most. The current hour may be partial. Hourly data starts at the first diagnostics window. Compare requests, responses, samples, locally novel samples, metadata acquired and confirmed created rows. These may cross hour boundaries. Local novelty uses up to 250000 hashes over 24 hours. Targets and responding regions are separate lifetime counts. The observations table retains up to 250000 local records for seven days since last observation. It stores the initial source and up to 32 distinct peer tags per hash. Recent announcements get a priority boost for ten minutes. The likely_recent flag requires a claimed creation date within 24 hours, local first sighting within one hour and two distinct peer endpoints at acquisition. This cannot prove publication time.
+
+The trend compares created/acquired over the last three complete hours with the preceding 21. It needs all three recent and at least 12 older populated hours, at least 50 acquisitions per period, and at least ten older inserts. Under half the previous yield shifts the quality slots to exploration. High delivery failures or queue drops flag backpressure instead. Inspect sniff-network, sniff-storage and sniff-trend together. Overload slows sampling until recovery. Changes do not raise the metadata concurrency limit.
 
 ### Diagnostics
 

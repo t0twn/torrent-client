@@ -9,6 +9,7 @@ import atexit
 import logging
 import queue
 import socket
+import sqlite3
 import threading
 import datetime as dt
 from collections import deque
@@ -1053,7 +1054,7 @@ def handle_alert_metadata_received(a):
             created = torrent_file.creation_date()
         except (RuntimeError, AttributeError, OverflowError):
             created = None
-        HISTORY.classify(info_hash, created)
+        history_call(HISTORY.classify, info_hash, created)
     queued = False
     if not TORRENTS.put(info_hash, None):
         logging.warning("torrent capacity reached, dropping metadata")
@@ -1153,6 +1154,9 @@ class Sampler:
         self.max_pending = max(1, min(16, env_int("SNIFF_SAMPLE_CONCURRENCY", 4)))
         self.timeout = max(5, env_int("SNIFF_SAMPLE_TIMEOUT", 20))
         self.outcomes = deque(maxlen=20)
+        self.window = [0, 0, 0, 0]
+        self.auto = bool(env_int("SNIFF_AUTO_TUNE", 1))
+        self.pressure = False
         self.requests = self.replies = self.timeouts = 0
         self.families = []
         self.family_cursor = 0
@@ -1163,6 +1167,8 @@ class Sampler:
         self.cooldown = TTLCache(maxsize=8192, ttl=86400)
 
     def outcome(self, success, novel=0):
+        if not self.auto or self.pressure:
+            return
         self.outcomes.append((success, novel))
         if len(self.outcomes) < 10:
             return
@@ -1172,6 +1178,19 @@ class Sampler:
         elif rate > .7 and any(n for _, n in self.outcomes):
             self.interval = max(5, self.interval*.8)
         self.outcomes.clear()
+
+    def tune(self, state, overloaded):
+        if not self.auto:
+            return
+        if state is not None:
+            self.pool.explore = state == "low_yield"
+        if overloaded:
+            self.pressure = True
+            self.interval = min(self.base_interval*4, max(self.base_interval, self.interval*1.5))
+            self.outcomes.clear()
+        elif self.pressure:
+            self.interval = max(self.base_interval, self.interval*.8)
+            self.pressure = self.interval > self.base_interval
 
     def tick(self, session, now):
         for ep, start in list(self.pending.items()):
@@ -1216,6 +1235,7 @@ class Sampler:
                 self.pool.sent(ep)
                 self.pending[ep] = now
                 self.requests += 1
+                self.window[0] += 1
                 self.health[family]["sent"] += 1
                 try:
                     session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target(assigned)))
@@ -1250,6 +1270,9 @@ class Sampler:
                 novel = self.pool.samples(endpoint, hashes)
                 self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel, max(0, now-start))
                 self.replies += 1
+                self.window[1] += 1
+                self.window[2] += novel
+                self.window[3] += len(hashes)
                 stats = self.health[6 if ":" in endpoint[0] else 4]
                 stats["replies"] += 1
                 stats["samples"] += len(hashes)
@@ -1266,6 +1289,25 @@ class Sampler:
 
 SAMPLER = None
 HISTORY = None
+HISTORY_RETRY = 0.0
+
+
+def history_call(operation, *args, fallback=None):
+    """An optional discovery DB fault must not break passive metadata acquisition."""
+    global HISTORY_RETRY
+    if time.monotonic() < HISTORY_RETRY:
+        return fallback
+    try:
+        return operation(*args)
+    except sqlite3.Error:
+        HISTORY_RETRY = time.monotonic() + 60
+        logging.warning("discovery SQLite unavailable, pausing active history for 60s")
+        if HISTORY is not None:
+            try:
+                HISTORY.db.rollback()
+            except sqlite3.Error:
+                pass
+        return fallback
 
 
 def handle_alert_announce_peer(a):
@@ -1332,7 +1374,7 @@ def connect_source(handle, endpoint):
 
 def discover(info_hash, priority, endpoint=None):
     if HISTORY is not None:
-        priority = HISTORY.observe_hash(info_hash, priority, endpoint)
+        priority = history_call(HISTORY.observe_hash, info_hash, priority, endpoint, fallback=priority)
     if (DELIVERY is not None and info_hash not in TORRENTS
             and info_hash not in LIVE_HANDLES
             and SNIFF_SCHEDULER.state_of(info_hash) in (None, CandidateState.COOLDOWN)
@@ -1602,7 +1644,7 @@ def handle_alerts():
         handle_alert_add_torrent(a)
         handle_alert_state_update(a)
         if SAMPLER is not None:
-            SAMPLER.receive(a, time.monotonic())
+            history_call(SAMPLER.receive, a, time.monotonic())
         handle_alert_announce_peer(a)
         handle_alert_metadata_received(a)
 
@@ -1763,8 +1805,18 @@ def _drive_sniff_scheduler(now):
     LATE_HANDLE_REMOVAL_RETRIES.clear()
     LATE_HANDLE_REMOVAL_RETRIES.extend(remaining_retries)
 
-    if scheduler.maybe_emit_diagnostics(now=now):
-        logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in STORAGE_METRICS.consume().items()))
+    snapshot = scheduler.maybe_emit_diagnostics(now=now)
+    if snapshot:
+        storage = STORAGE_METRICS.consume()
+        logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in storage.items()))
+        if HISTORY is not None:
+            state = history_call(HISTORY.record_window, storage, snapshot, SAMPLER)
+            if state:
+                logging.info("sniff-trend state=%s", state)
+            if SAMPLER:
+                busy = (snapshot["queued"] >= scheduler.config.max_queue_size*.8
+                        or storage["lookup_drop"] or storage["failed"] or storage["lookup_error"])
+                SAMPLER.tune(state, busy)
 
 
 def alert_handle():
@@ -1784,9 +1836,9 @@ def alert_handle():
 
         handle_alerts()
         if SAMPLER is not None:
-            SAMPLER.tick(SESSION, now)
+            history_call(SAMPLER.tick, SESSION, now)
         elif HISTORY is not None:
-            HISTORY.maintain()
+            history_call(HISTORY.maintain)
         if MANAGEMENT_DISPATCHER:
             MANAGEMENT_DISPATCHER.drain()
         _drive_sniff_scheduler(now)
@@ -2026,7 +2078,11 @@ def main():
     sample_interval = env_int("SNIFF_SAMPLE_INTERVAL", 15)
     if not OPTIONS.download_mode and OPTIONS.enable_dht:
         os.makedirs(TORRENT_DIR, exist_ok=True)
-        pool = NodePool(os.path.join(TORRENT_DIR, "discovery.sqlite3"), env_int("SNIFF_NODE_LIMIT", 50000))
+        try:
+            pool = NodePool(os.path.join(TORRENT_DIR, "discovery.sqlite3"), env_int("SNIFF_NODE_LIMIT", 50000))
+        except sqlite3.Error:
+            logging.warning("discovery history unavailable, using volatile storage until restart")
+            pool = NodePool(":memory:", env_int("SNIFF_NODE_LIMIT", 50000))
         HISTORY = pool
         if sample_interval > 0:
             SAMPLER = Sampler(sample_interval, pool)
