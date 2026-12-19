@@ -22,6 +22,7 @@ used as metric labels or included in log messages.
 from __future__ import annotations
 
 import enum
+import math
 import logging
 import os
 import random
@@ -151,7 +152,7 @@ class SniffSchedulerConfig:
         )
         for name in positive:
             value = getattr(self, name)
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be positive (got {value})")
         if not 0.0 <= self.cooldown_jitter <= 1.0:
             raise ValueError(
@@ -466,14 +467,16 @@ class CooldownRegistry:
             attempts = (existing.attempts + 1) if existing else 1
         else:
             attempts = (existing.attempts + 1) if existing else 1
-            delay = min(
-                self.config.cooldown_base_seconds
-                * (self.config.cooldown_multiplier ** (attempts - 1)),
-                self.config.cooldown_max_seconds,
-            )
+            base = self.config.cooldown_base_seconds
+            maximum = self.config.cooldown_max_seconds
+            factor = self.config.cooldown_multiplier
+            # Saturate before exponentiation, including long-lived hot hashes.
+            if factor > 1 and (attempts-1)*math.log(factor) >= math.log(maximum)-math.log(base):
+                delay = maximum
+            else:
+                delay = base * factor ** (attempts-1)
             jitter = delay * self.config.cooldown_jitter
-            delay += rng.uniform(-jitter, jitter)
-            delay = max(0.0, delay)
+            delay = min(maximum, max(0.0, delay + rng.uniform(-jitter, jitter)))
 
         self._evict_expired(now)
 
@@ -550,6 +553,7 @@ class _Candidate:
     # Used to disambiguate stale alerts that arrive after the new
     # attempt's handle has not yet been registered.
     add_torrent_called_at: Optional[float] = None
+    missing_since: Optional[float] = None
 
 
 class PersistResult:
@@ -1352,6 +1356,31 @@ class SniffScheduler:
                 # Otherwise: keep IN_FLIGHT, slot occupied.
         return result
 
+    def reconcile_missing(self, now, inventory):
+        """Only release after two successful, separated native session snapshots."""
+        pending = [c for c in self._candidates.values()
+                   if c.state is CandidateState.IN_FLIGHT and c.handle is None
+                   and c.add_torrent_called_at is not None
+                   and now-c.add_torrent_called_at >= min(15, self.config.acquisition_timeout)
+                   and (c.missing_since is None or now-c.missing_since >= 5)]
+        if not pending:
+            return []
+        try:
+            live = inventory()
+        except (RuntimeError, AttributeError, ValueError):
+            return []
+        released = []
+        for c in pending:
+            key = c.info_hash
+            if key in live:
+                self.on_add_started(key, live[key], now=now)
+            elif c.missing_since is None:
+                c.missing_since = now
+            else:
+                self.on_async_add_failed(key, now=now)
+                released.append(key)
+        return released
+
     def ack_handle_removed(self, info_hash: str, *, now: Optional[float] = None) -> None:
         """Caller has removed the libtorrent handle for a timed-out hash.
 
@@ -1364,7 +1393,7 @@ class SniffScheduler:
             return
         if candidate.state is not CandidateState.PENDING_REMOVAL:
             return
-        self._enter_cooldown(info_hash, now=now, skip_record=True)
+        self._enter_cooldown(info_hash, now=now)
 
     def _expire_queue_waits(
         self,
@@ -1457,14 +1486,12 @@ class SniffScheduler:
         *,
         now: float,
         cancel_handle: bool = False,
-        skip_record: bool = False,
     ) -> None:
         candidate = self._candidates.get(info_hash)
         if cancel_handle and candidate is not None and candidate.handle is not None:
             candidate.handle = None
             candidate.handle_generation = 0
-        if not skip_record:
-            self.cooldowns.record_failure(info_hash, now)
+        self.cooldowns.record_failure(info_hash, now)
         if candidate is not None:
             candidate.state = CandidateState.COOLDOWN
             candidate.started_at = None

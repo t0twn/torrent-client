@@ -1723,6 +1723,18 @@ def _drive_sniff_scheduler(now):
             LIVE_HANDLES is not None and info_hash in LIVE_HANDLES
         )
 
+    def inventory():
+        result = {}
+        for handle in SESSION.get_torrents():
+            if handle.is_valid():
+                key = get_info_hash(handle.status().info_hashes)
+                if not key:
+                    raise ValueError("incomplete session inventory")
+                result[key] = handle
+        return result
+
+    for key in scheduler.reconcile_missing(now, inventory):
+        del_handle_torrents(None, key)
     promoted, pending_removals = scheduler.tick(
         now=now,
         cache_exists=_cache_exists,
