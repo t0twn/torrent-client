@@ -1,0 +1,49 @@
+import hashlib
+import os
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import libtorrent as lt
+
+import app
+from sniff_scheduler import SniffScheduler, SniffSchedulerConfig
+
+
+class PipelineTests(unittest.TestCase):
+    def test_real_libtorrent_alerts(self):
+        with tempfile.TemporaryDirectory() as path:
+            session = lt.session(dict(enable_dht=False, enable_lsd=False,
+                enable_upnp=False, enable_natpmp=False, listen_interfaces="127.0.0.1:0",
+                alert_mask=0x7fffffff))
+            data = lt.bencode({b'name': b'test', b'length': 1, b'piece length': 16384,
+                               b'pieces': hashlib.sha1(b'x').digest()})
+            key = hashlib.sha1(data).hexdigest()
+            params = lt.parse_magnet_uri('magnet:?xt=urn:btih:' + key)
+            params.save_path = path
+            params.flags |= lt.torrent_flags.upload_mode | lt.torrent_flags.paused
+            q = SniffScheduler(SniffSchedulerConfig())
+            q.on_announce(key)
+            session.async_add_torrent(params)
+            for _ in range(200):
+                time.sleep(.01)
+                for alert in session.pop_alerts():
+                    if isinstance(alert, lt.add_torrent_alert):
+                        handle = alert.handle
+                        self.assertTrue(q.on_add_started(key, handle))
+                        handle.set_metadata(data)
+                    if isinstance(alert, lt.metadata_received_alert):
+                        self.assertEqual(handle, alert.handle)
+                        self.assertTrue(q.on_metadata_received(key, alert.handle))
+                        self.assertEqual(q.in_flight_count(), 0)
+                        session.remove_torrent(handle)
+                        self.assertNotEqual(handle, session.add_torrent(params))
+                        return
+            self.fail("missing metadata alert")
+
+    def test_failed_storage_does_not_cache(self):
+        with tempfile.TemporaryDirectory() as path, patch.object(app, "TORRENT_DIR", path), \
+                patch.object(lt, "create_torrent"), patch.object(app, "save_torrent_db_object", return_value=None):
+            self.assertFalse(app.persist_torrent_metadata(None, "abc"))
+            self.assertFalse(os.listdir(path))

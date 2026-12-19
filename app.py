@@ -370,18 +370,23 @@ def save_torrent_db_object(torrent):
                     timeout=5
                 )
                 resp.raise_for_status()
+                status = resp.json().get("status")
+                if (resp.status_code, status) not in {(201, "created"), (200, "skipped")}:
+                    raise ValueError("unexpected storage acknowledgement")
+                return status
             except Exception as e:
                 logging.warning("failed to post torrent object: %s", e)
-            return
+            return None
 
         with Session(ENGINE) as session:
             exists = session.execute(
                 select(Torrent).filter_by(info_hash=torrent_db_object.info_hash)
             ).scalar_one_or_none()
             if exists:
-                return
+                return "skipped"
             session.add(torrent_db_object)
             session.commit()
+            return "created"
     except Exception as e:
         logging.warning("failed to save torrent db object: %s", e)
 
@@ -875,11 +880,13 @@ def persist_torrent_metadata(torrent_file, info_hash):
     try:
         torrent_obj = lt.create_torrent(torrent_file)
         os.makedirs(TORRENT_DIR, exist_ok=True)
-        save_torrent_db_object(torrent_file)
+        if not save_torrent_db_object(torrent_file):
+            return False
 
         cache_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
-        with open(cache_file, "wb") as f:
+        with open(cache_file + ".part", "wb") as f:
             f.write(lt.bencode(torrent_obj.generate()))
+        os.replace(cache_file + ".part", cache_file)
 
         logging.debug("torrent cached to .torrent file")
         return True
@@ -1039,7 +1046,7 @@ def _teardown_metadata_handle_by_handle(handle, info_hash):
     SESSION.remove_torrent(handle)
     if info_hash is not None and LIVE_HANDLES is not None:
         # Only discard if LIVE_HANDLES still points at this handle.
-        if LIVE_HANDLES.get(info_hash) is handle:
+        if LIVE_HANDLES.get(info_hash) == handle:
             LIVE_HANDLES.discard(info_hash)
 
 

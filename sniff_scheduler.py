@@ -965,7 +965,7 @@ class SniffScheduler:
             return
         if candidate.handle is not None:
             # We have a registered handle; compare by identity.
-            if alert_handle is not None and candidate.handle is not alert_handle:
+            if alert_handle is not None and candidate.handle != alert_handle:
                 self.diagnostics.late_alert_ignored += 1
                 return
             # alert_handle matches or is None; accept as current.
@@ -1032,7 +1032,7 @@ class SniffScheduler:
         if candidate.state is not CandidateState.IN_FLIGHT:
             self.diagnostics.late_alert_ignored += 1
             return None
-        if handle is not None and candidate.handle is not None and candidate.handle is not handle:
+        if handle is not None and candidate.handle is not None and candidate.handle != handle:
             # Old handle from a previous attempt that has already timed
             # out (and whose removal has been acked) must not transition
             # the new attempt to PERSISTING.
@@ -1081,7 +1081,7 @@ class SniffScheduler:
             # Conservative: don't change state.
             self.diagnostics.late_alert_ignored += 1
             return False
-        if handle is not None and candidate.handle is not handle:
+        if handle is not None and candidate.handle != handle:
             self.diagnostics.late_alert_ignored += 1
             return False
         self._enter_cooldown(info_hash, now=now)
