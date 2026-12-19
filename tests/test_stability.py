@@ -98,3 +98,20 @@ class Stability(unittest.TestCase):
         q.enqueue_persist_result("active",True,job)
         q.drain_persist_results(now=4)
         self.assertEqual((q.in_flight_count(),q.persisting_count()),(1,0))
+
+    def test_history_worker_drain_and_cache_quota(self):
+        import tempfile, sqlite3
+        with tempfile.TemporaryDirectory() as d, patch.dict("os.environ",TORRENT_CACHE_MAX_BYTES="5"):
+            worker = app.HistoryWorker(d,0)
+            for i in range(500):
+                worker.observe_hash("ab"*20,2,None)
+            worker.close()
+            self.assertFalse(worker.thread.is_alive())
+            with sqlite3.connect(d+"/discovery.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT announce_count FROM observations").fetchone()[0],500)
+            for key in ("ab"*20,"bc"*20):
+                app.cache_store.write(d,key,b"123")
+            self.assertFalse(app.cache_store.contains(d,"ab"*20))
+            self.assertTrue(app.cache_store.contains(d,"bc"*20))
+            app.cache_store.cleanup(d,10**11)
+            self.assertFalse(app.cache_store.contains(d,"bc"*20))

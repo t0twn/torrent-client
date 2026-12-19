@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 import os
 import ipaddress
+import cache_store
 from cachetools import TTLCache
 import sys
 import time
@@ -927,10 +928,7 @@ def persist_torrent_metadata(torrent_file, info_hash):
         if not status:
             return False
 
-        cache_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
-        with open(cache_file + ".part", "wb") as f:
-            f.write(lt.bencode(torrent_obj.generate()))
-        os.replace(cache_file + ".part", cache_file)
+        cache_store.write(TORRENT_DIR, info_hash, lt.bencode(torrent_obj.generate()))
 
         logging.debug("torrent cached to .torrent file")
         return True
@@ -1114,14 +1112,7 @@ def cleanup_old_cache_files(days=7):
     if not os.path.isdir(TORRENT_DIR):
         return
     cutoff = time.time() - days * 24 * 3600
-    for entry in os.scandir(TORRENT_DIR):
-        if not entry.name.endswith(".torrent"):
-            continue
-        try:
-            if entry.is_file() and entry.stat().st_mtime < cutoff:
-                os.remove(entry.path)
-        except Exception as e:
-            logging.warning("failed to remove cache file %s: %s", entry.path, e)
+    cache_store.cleanup(TORRENT_DIR, cutoff)
 
 
 def cache_cleanup_loop():
@@ -1257,15 +1248,21 @@ class Sampler:
         if not isinstance(alert, (lt.dht_live_nodes_alert, lt.dht_sample_infohashes_alert)):
             return
         if isinstance(alert, lt.dht_sample_infohashes_alert):
-            endpoint = tuple(alert.endpoint)
+            info = tuple(alert.endpoint), alert.interval, alert.samples
+        else:
+            info = None
+        self.response(alert.nodes, info, now, discover)
+
+    def response(self, nodes, info, now, publish):
+        if info:
+            endpoint, delay, samples = info
             start = self.pending.pop(endpoint, None)
             if (self.pool and start is None) or (not self.pool and endpoint not in self.cooldown):
                 return
-            delay = alert.interval
             if hasattr(delay, "total_seconds"):
                 delay = delay.total_seconds()
             self.cooldown[endpoint] = now + max(60, int(delay))
-            hashes = [str(h) for h in list(alert.samples)[:256]]
+            hashes = [str(h) for h in list(samples)[:256]]
             if self.pool:
                 novel = self.pool.samples(endpoint, hashes)
                 self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel, max(0, now-start))
@@ -1278,13 +1275,109 @@ class Sampler:
                 stats["samples"] += len(hashes)
                 self.outcome(True, novel)
             for sample in hashes:
-                discover(sample, 1)
-        for node in alert.nodes:
+                publish(sample, 1)
+        for node in nodes:
             endpoint = public_endpoint(*node["endpoint"])
             if endpoint and self.pool:
                 self.pool.observe(endpoint, str(node["nid"]))
             elif endpoint and self.cooldown.get(endpoint, 0) <= now:
                 self.nodes[endpoint] = True
+
+
+class HistoryWorker:
+    """One SQLite owner. Never pass native alert wrappers to another thread."""
+    def __init__(self, directory, interval):
+        self.directory = directory
+        self.interval = interval
+        self.commands = queue.Queue(8192)
+        self.control = queue.Queue(256)
+        self.results = queue.Queue(2048)
+        self.drops = 0
+        self.next_tick = 0
+        self.regions = None
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True, name="discovery")
+        self.thread.start()
+
+    def submit(self, name, *args, control=False):
+        try:
+            (self.control if control else self.commands).put_nowait((name, args))
+        except queue.Full:
+            self.drops += 1
+
+    def observe_hash(self, key, priority, endpoint):
+        self.submit("observe_hash", key, priority, endpoint)
+        return priority
+
+    def classify(self, key, created):
+        self.submit("classify", key, created)
+
+    def receive(self, alert, now):
+        sample = isinstance(alert, lt.dht_sample_infohashes_alert)
+        if sample or isinstance(alert, lt.dht_live_nodes_alert):
+            nodes = [dict(endpoint=tuple(n["endpoint"]), nid=str(n["nid"])) for n in alert.nodes]
+            info = (tuple(alert.endpoint),alert.interval,[str(h) for h in alert.samples]) if sample else None
+            self.submit("response", nodes, info, now, control=True)
+
+    def tick(self, session, now):
+        for _ in range(256):
+            try:
+                discover(*self.results.get_nowait())
+            except queue.Empty:
+                break
+        if now >= self.next_tick:
+            self.submit("tick", session, now, control=True)
+            self.next_tick = now + .45
+
+    def publish(self, key, priority):
+        try:
+            self.results.put_nowait((key,priority))
+        except queue.Full:
+            self.drops += 1
+
+    def run(self):
+        limit = env_int("SNIFF_NODE_LIMIT", 50000)
+        try:
+            pool = NodePool(os.path.join(self.directory,"discovery.sqlite3"),limit)
+        except sqlite3.Error:
+            logging.warning("discovery database unavailable, using volatile history")
+            pool = NodePool(":memory:",limit)
+        sampler = Sampler(self.interval,pool) if self.interval > 0 else None
+        try:
+            while not self.stopping.is_set() or not self.commands.empty() or not self.control.empty():
+                try:
+                    try:
+                        action,args = self.control.get_nowait()
+                    except queue.Empty:
+                        action,args = self.commands.get(timeout=.1)
+                except queue.Empty:
+                    continue
+                try:
+                    if action == "tick" and sampler:
+                        sampler.regions = self.regions
+                        sampler.tick(*args)
+                    elif action == "response" and sampler:
+                        sampler.response(*args, publish=self.publish)
+                    elif action == "window":
+                        storage, snapshot, busy = args
+                        state = pool.record_window(storage, snapshot, sampler)
+                        if sampler:
+                            sampler.tune(state, busy)
+                        logging.info("sniff-history trend=%s drops=%d", state, self.drops)
+                    else:
+                        getattr(pool, action)(*args)
+                    pool.maintain()
+                except sqlite3.Error:
+                    pool.db.rollback()
+                    logging.warning("discovery database unavailable, keeping passive discovery")
+                    if self.stopping.wait(1):
+                        break
+        finally:
+            pool.close()
+
+    def close(self):
+        self.stopping.set()
+        self.thread.join(timeout=5)
 
 
 SAMPLER = None
@@ -1381,7 +1474,7 @@ def discover(info_hash, priority, endpoint=None):
             and info_hash not in LIVE_HANDLES
             and SNIFF_SCHEDULER.state_of(info_hash) in (None, CandidateState.COOLDOWN)
             and not SNIFF_SCHEDULER.cooldowns.is_blocked(info_hash, time.monotonic())
-            and not os.path.exists(os.path.join(TORRENT_DIR, info_hash + ".torrent"))):
+            and not cache_store.contains(TORRENT_DIR, info_hash)):
         if DELIVERY.token and priority < 2 and len(DELIVERY.waiting) + SNIFF_SCHEDULER.queued_count() >= SNIFF_SCHEDULER.config.max_queue_size:
             STORAGE_METRICS.record("lookup_drop")
             return
@@ -1392,8 +1485,7 @@ def discover(info_hash, priority, endpoint=None):
 
 def admit(info_hash, priority):
     scheduler = SNIFF_SCHEDULER
-    info_hash_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
-    cache_exists = os.path.exists(info_hash_file)
+    cache_exists = cache_store.contains(TORRENT_DIR, info_hash)
     session_known = info_hash in TORRENTS or (
         LIVE_HANDLES is not None and info_hash in LIVE_HANDLES
     )
@@ -1718,7 +1810,7 @@ def _drive_sniff_scheduler(now):
             pass
 
     def _cache_exists(info_hash):
-        return os.path.exists(os.path.join(TORRENT_DIR, info_hash + '.torrent'))
+        return cache_store.contains(TORRENT_DIR, info_hash)
 
     def _session_known(info_hash):
         return info_hash in TORRENTS or (
@@ -1825,13 +1917,10 @@ def _drive_sniff_scheduler(now):
         storage = STORAGE_METRICS.consume()
         logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in storage.items()))
         if HISTORY is not None:
-            state = history_call(HISTORY.record_window, storage, snapshot, SAMPLER)
-            if state:
-                logging.info("sniff-trend state=%s", state)
-            if SAMPLER:
-                busy = (snapshot["queued"] >= scheduler.config.max_queue_size*.8
-                        or storage["lookup_drop"] or storage["failed"] or storage["lookup_error"])
-                SAMPLER.tune(state, busy)
+            busy = (snapshot["queued"] >= scheduler.config.max_queue_size*.8
+                    or storage["lookup_drop"] or storage["failed"] or storage["lookup_error"])
+            HISTORY.submit("window", storage, snapshot, busy, control=True)
+
 
 
 def alert_handle():
@@ -1852,8 +1941,7 @@ def alert_handle():
         handle_alerts()
         if SAMPLER is not None:
             history_call(SAMPLER.tick, SESSION, now)
-        elif HISTORY is not None:
-            history_call(HISTORY.maintain)
+
         if MANAGEMENT_DISPATCHER:
             MANAGEMENT_DISPATCHER.drain()
         _drive_sniff_scheduler(now)
@@ -2093,15 +2181,10 @@ def main():
     sample_interval = env_int("SNIFF_SAMPLE_INTERVAL", 15)
     if not OPTIONS.download_mode and OPTIONS.enable_dht:
         os.makedirs(TORRENT_DIR, exist_ok=True)
-        try:
-            pool = NodePool(os.path.join(TORRENT_DIR, "discovery.sqlite3"), env_int("SNIFF_NODE_LIMIT", 50000))
-        except sqlite3.Error:
-            logging.warning("discovery history unavailable, using volatile storage until restart")
-            pool = NodePool(":memory:", env_int("SNIFF_NODE_LIMIT", 50000))
-        HISTORY = pool
+        HISTORY = HistoryWorker(TORRENT_DIR, sample_interval)
         if sample_interval > 0:
-            SAMPLER = Sampler(sample_interval, pool)
-        atexit.register(pool.close)
+            SAMPLER = HISTORY
+        atexit.register(HISTORY.close)
 
     global DELIVERY
     if not OPTIONS.download_mode and not OPTIONS.use_local_storage:

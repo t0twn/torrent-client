@@ -1,6 +1,7 @@
 """Bounded discovery lookup and durable, at-least-once metadata delivery."""
 import json
 import shutil
+import cache_store
 import uuid
 import logging
 import os
@@ -225,11 +226,9 @@ class Delivery:
             keys = db.execute("SELECT hash FROM pending WHERE state='acked' AND due<=? ORDER BY due LIMIT 16",
                               (time.time(),)).fetchall()
             for (key,) in keys:
-                path = os.path.join(self.directory, key + ".torrent")
                 try:
-                    with open(path + ".tmp", "wb") as f:
-                        f.write(db.execute("SELECT data FROM pending WHERE hash=?", (key,)).fetchone()[0])
-                    os.replace(path + ".tmp", path)
+                    data = db.execute("SELECT data FROM pending WHERE hash=?", (key,)).fetchone()[0]
+                    cache_store.write(self.directory, key, data)
                 except OSError:
                     with db:
                         db.execute("UPDATE pending SET due=? WHERE hash=?", (time.time()+60,key))

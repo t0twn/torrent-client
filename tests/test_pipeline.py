@@ -104,7 +104,7 @@ class PipelineTests(unittest.TestCase):
             http = Mock()
             http.post.side_effect = Timeout()
             self.assertTrue(out.flush(http))
-            self.assertFalse(os.path.exists(os.path.join(path, key+".torrent")))
+            self.assertFalse(app.cache_store.contains(path, key))
             out = app.Delivery(out.base, path, m)
             self.assertEqual(out.lookup(http, [key]), {key})
             self.assertFalse(out.flush(http))
@@ -115,7 +115,7 @@ class PipelineTests(unittest.TestCase):
             http.post.return_value.json.return_value = dict(status="created", info_hash=key)
             self.assertTrue(out.flush(http))
             self.assertFalse(out.flush(http))
-            self.assertTrue(os.path.exists(os.path.join(path, key+".torrent")))
+            self.assertTrue(app.cache_store.contains(path, key))
             self.assertEqual(m.consume()["created"], 1)
 
     def test_sample_cooldown_and_routing(self):
