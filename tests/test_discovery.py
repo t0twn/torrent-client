@@ -71,3 +71,15 @@ class Discovery(unittest.TestCase):
             pool.maintain()
             self.assertIsNone(pool.pick())
             pool.close()
+
+    def test_complete_keyspace_and_attribution(self):
+        pool = app.NodePool(":memory:")
+        self.addCleanup(pool.close)
+        self.assertEqual({pool.target()[0] for _ in range(256)}, set(range(256)))
+        ep = ("8.8.8.8", 6881)
+        pool.observe(ep, "ef"*20)
+        pool.sent(ep)
+        self.assertEqual(pool.samples(ep, ["a", "a", "b"]), 2)
+        self.assertEqual(pool.samples(ep, ["a"]), 0)
+        stats = pool.coverage()[239]
+        self.assertEqual((stats["samples"], stats["novel"], stats["queried"]), (4, 2, 1))

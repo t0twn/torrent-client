@@ -1160,7 +1160,7 @@ class Sampler:
             if ep and public_endpoint(*ep):
                 self.pool.sent(ep)
                 self.cooldown[ep] = now + 3600
-                session.dht_sample_infohashes(ep, lt.sha1_hash(os.urandom(20)))
+                session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target()))
             return
         while self.nodes:
             endpoint, _ = self.nodes.popitem()
@@ -1181,10 +1181,12 @@ class Sampler:
             if hasattr(delay, "total_seconds"):
                 delay = delay.total_seconds()
             self.cooldown[endpoint] = now + max(60, int(delay))
+            hashes = [str(h) for h in list(alert.samples)[:256]]
             if self.pool:
-                self.pool.replied(endpoint, max(60, int(delay)), len(alert.samples))
-            for sample in list(alert.samples)[:256]:
-                discover(str(sample), 1)
+                novel = self.pool.samples(endpoint, hashes)
+                self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel)
+            for sample in hashes:
+                discover(sample, 1)
         for node in alert.nodes:
             endpoint = public_endpoint(*node["endpoint"])
             if endpoint and self.pool:

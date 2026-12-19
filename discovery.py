@@ -1,4 +1,5 @@
 """Single-writer BEP 51 routing history. All timestamps on disk are Unix seconds."""
+import os
 import sqlite3
 import time
 
@@ -11,6 +12,12 @@ class NodePool:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS coverage(
+                region INTEGER PRIMARY KEY, last_visit REAL DEFAULT 0,
+                visits INTEGER DEFAULT 0, replies INTEGER DEFAULT 0,
+                samples INTEGER DEFAULT 0, novel INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS seen(hash TEXT PRIMARY KEY, stamp REAL);
+            CREATE INDEX IF NOT EXISTS seen_stamp ON seen(stamp);
             PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS nodes(
                 ip TEXT, port INTEGER, nid TEXT, region INTEGER, family INTEGER,
@@ -22,6 +29,8 @@ class NodePool:
             CREATE INDEX IF NOT EXISTS due_nodes ON nodes(due);
             CREATE INDEX IF NOT EXISTS last_seen_nodes ON nodes(last_seen);
         """)
+        self.db.executemany("INSERT OR IGNORE INTO coverage(region) VALUES(?)", ((i,) for i in range(256)))
+        self.db.commit()
         self.maintenance = 0
         self.commit_at = 0
 
@@ -39,10 +48,36 @@ class NodePool:
             self.db.execute("DELETE FROM nodes WHERE last_seen < ?", (now - 7*86400,))
             self.db.execute("""DELETE FROM nodes WHERE rowid IN (
                 SELECT rowid FROM nodes ORDER BY last_seen DESC LIMIT -1 OFFSET ?)""", (self.limit,))
+            self.db.execute("DELETE FROM seen WHERE stamp<?", (now-86400,))
+            self.db.execute("DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen ORDER BY stamp DESC LIMIT -1 OFFSET 250000)")
             self.maintenance = now + 60
         if now >= self.commit_at:
             self.db.commit()
             self.commit_at = now + 5
+
+    def target(self):
+        # Change the traversal prefix, leaving the remaining 152 bits random.
+        row = self.db.execute("SELECT region FROM coverage ORDER BY last_visit,visits,region LIMIT 1").fetchone()
+        region = row[0]
+        self.db.execute("UPDATE coverage SET last_visit=?,visits=visits+1 WHERE region=?",
+                        (self.clock(), region))
+        return bytes([region]) + os.urandom(19)
+
+    def samples(self, ep, hashes):
+        # Attribute samples to the responding node, not the lookup target.
+        before = self.db.total_changes
+        stamp = self.clock()
+        self.db.executemany("INSERT OR IGNORE INTO seen VALUES(?,?)", ((h, stamp) for h in hashes))
+        novel = self.db.total_changes - before
+        self.db.execute("""UPDATE coverage SET replies=replies+1,samples=samples+?,novel=novel+?
+            WHERE region=(SELECT region FROM nodes WHERE ip=? AND port=?)""", (len(hashes), novel, *ep))
+        return novel
+
+    def coverage(self):
+        return self.db.execute("""SELECT c.*,coalesce(n.contacts,0) AS contacts,
+            coalesce(n.queried,0) AS queried FROM coverage c LEFT JOIN
+            (SELECT region,count(*) AS contacts,sum(requests>0) AS queried FROM nodes GROUP BY region) n
+            USING(region) ORDER BY region""").fetchall()
 
     def pick(self):
         row = self.db.execute("SELECT ip,port FROM nodes WHERE due<=? ORDER BY due LIMIT 1",
