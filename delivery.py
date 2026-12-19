@@ -179,7 +179,10 @@ class Delivery:
             if single:
                 response = http.post(self.base, json=json.loads(batch[0][1]), timeout=10)
                 response.raise_for_status()
-                outcome = response.json()["status"]
+                result = response.json()
+                if result.get("info_hash") != batch[0][0]:
+                    raise ValueError("mismatched hash")
+                outcome = result["status"]
                 if (response.status_code, outcome) not in ((201, "created"), (200, "skipped")):
                     raise ValueError("invalid acknowledgement")
                 created = int(outcome == "created")
@@ -188,10 +191,10 @@ class Delivery:
                 response.raise_for_status()
                 result = response.json()
                 created = result["created"]
-                if (result["status"] != "ok" or result["total"] != len(batch)
+                if (type(created) is not int or type(result["skipped"]) is not int or result["status"] != "ok" or result["total"] != len(batch)
                         or not 0 <= created <= len(batch) or created + result["skipped"] != len(batch)):
                     raise ValueError("invalid bulk acknowledgement")
-        except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
             code = getattr(getattr(exc, "response", None), "status_code", None)
             with db:
                 for key, _, attempts in batch:

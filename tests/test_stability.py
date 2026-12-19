@@ -71,3 +71,15 @@ class Stability(unittest.TestCase):
         out.flush(http)
         with sqlite3.connect(out.path) as db:
             self.assertEqual(db.execute("SELECT state FROM pending").fetchone()[0], "dead")
+
+    def test_wrong_ack_remains_pending(self):
+        import sqlite3
+        out = self.outbox()
+        out.put({"info_hash":"a"}, b"x")
+        with sqlite3.connect(out.path) as db:
+            db.execute("UPDATE pending SET attempts=1")
+        http = Mock()
+        http.post.return_value.status_code = 200
+        http.post.return_value.json.return_value = dict(status="skipped", info_hash="b")
+        out.flush(http)
+        self.assertEqual(out.refresh_pressure()[0],1)

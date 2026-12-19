@@ -112,7 +112,7 @@ class PipelineTests(unittest.TestCase):
                 db.execute("UPDATE pending SET due=0")
             http.post.side_effect = None
             http.post.return_value.status_code = 201
-            http.post.return_value.json.return_value = dict(status="created")
+            http.post.return_value.json.return_value = dict(status="created", info_hash=key)
             self.assertTrue(out.flush(http))
             self.assertFalse(out.flush(http))
             self.assertTrue(os.path.exists(os.path.join(path, key+".torrent")))
