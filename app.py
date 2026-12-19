@@ -1373,6 +1373,8 @@ def connect_source(handle, endpoint):
 
 
 def discover(info_hash, priority, endpoint=None):
+    if DELIVERY is not None and DELIVERY.paused:
+        return
     if HISTORY is not None:
         priority = history_call(HISTORY.observe_hash, info_hash, priority, endpoint, fallback=priority)
     if (DELIVERY is not None and info_hash not in TORRENTS
@@ -1704,7 +1706,7 @@ def _drive_sniff_scheduler(now):
     if scheduler is None:
         return
 
-    if DELIVERY is not None:
+    if DELIVERY is not None and not DELIVERY.paused:
         DELIVERY.drain(admit)
 
     # Drain persist results and clean up TORRENTS on the alert-loop thread.
@@ -1737,6 +1739,7 @@ def _drive_sniff_scheduler(now):
         del_handle_torrents(None, key)
     promoted, pending_removals = scheduler.tick(
         now=now,
+        can_start=lambda key: DELIVERY is None or not DELIVERY.paused,
         cache_exists=_cache_exists,
         session_known=_session_known,
     )

@@ -30,3 +30,44 @@ class Stability(unittest.TestCase):
         self.assertFalse(q.reconcile_missing(21, Mock(side_effect=RuntimeError)))
         self.assertEqual(q.reconcile_missing(22, dict), ["absent"])
         self.assertEqual(q.in_flight_count(), 1)
+
+    def outbox(self):
+        import tempfile
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        return app.Delivery("http://local/api/torrents", d.name, app.StorageMetrics())
+
+    def test_outbox_limit_and_retry_fairness(self):
+        import sqlite3
+        out = self.outbox()
+        out.limit = 2
+        out.put({"info_hash":"a"}, b"x")
+        with sqlite3.connect(out.path) as db:
+            db.execute("UPDATE pending SET attempts=1")
+        out.put({"info_hash":"b"}, b"x")
+        self.assertTrue(out.paused)
+        with self.assertRaises(OSError):
+            out.put({"info_hash":"c"}, b"x")
+        http = Mock()
+        batch = Mock()
+        batch.json.return_value = dict(created=1,skipped=0,total=1,status="ok")
+        single = Mock(status_code=201)
+        single.json.return_value = dict(status="created",info_hash="a")
+        http.post.side_effect = [batch, single]
+        out.flush(http)
+        self.assertEqual(http.post.call_count, 2)
+        self.assertEqual(out.refresh_pressure(), (0,0))
+        self.assertFalse(out.paused)
+
+    def test_bad_item_isolated(self):
+        import requests, sqlite3
+        out = self.outbox()
+        out.put({"info_hash":"a"}, b"x")
+        http = Mock()
+        http.post.side_effect = requests.HTTPError(response=Mock(status_code=413))
+        out.flush(http)
+        with sqlite3.connect(out.path) as db:
+            db.execute("UPDATE pending SET due=0")
+        out.flush(http)
+        with sqlite3.connect(out.path) as db:
+            self.assertEqual(db.execute("SELECT state FROM pending").fetchone()[0], "dead")
