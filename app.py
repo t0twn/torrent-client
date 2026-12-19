@@ -19,7 +19,7 @@ from typing import List, Optional
 import requests
 import libtorrent as lt
 
-from delivery import Delivery
+from delivery import Delivery, RegionClient
 from discovery import NodePool
 from management import CommandDispatcher, LiveHandles, ManagementService, start_management_server
 from sniff_scheduler import (
@@ -1141,6 +1141,7 @@ class Sampler:
     """Rate-limited BEP 51 sampling with per-endpoint backoff."""
     def __init__(self, interval, pool=None):
         self.pool = pool
+        self.regions = None
         self.interval = self.base_interval = max(5, interval)
         self.pending = {}
         self.max_pending = max(1, min(16, env_int("SNIFF_SAMPLE_CONCURRENCY", 4)))
@@ -1195,6 +1196,9 @@ class Sampler:
             return
         self.next_query = now + self.interval
         if self.pool:
+            assigned = self.regions.current(now) if self.regions else None
+            if assigned is not None and not assigned:
+                return
             ep = None
             for _ in self.families:
                 family = self.families[self.family_cursor % len(self.families)]
@@ -1208,7 +1212,7 @@ class Sampler:
                 self.requests += 1
                 self.health[family]["sent"] += 1
                 try:
-                    session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target()))
+                    session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target(assigned)))
                 except (RuntimeError, ValueError):
                     self.health[family]["errors"] += 1
                     self.pending.pop(ep)
@@ -2019,6 +2023,9 @@ def main():
     if not OPTIONS.download_mode and not OPTIONS.use_local_storage:
         DELIVERY = Delivery(REMOTE_STORAGE_ENDPOINT, TORRENT_DIR, STORAGE_METRICS)
         DELIVERY.start()
+        if SAMPLER and DELIVERY.token and env_int("SNIFF_COORDINATE_REGIONS", 1):
+            SAMPLER.regions = RegionClient(DELIVERY)
+            threading.Thread(target=SAMPLER.regions.run, daemon=True).start()
 
     metadata_thread = threading.Thread(target=metadata_worker, daemon=True)
     metadata_thread.start()

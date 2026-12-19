@@ -136,3 +136,15 @@ class Discovery(unittest.TestCase):
             if s.families == [4, 6]:
                 break
         self.assertEqual(s.families, [4, 6])
+
+    def test_region_client_expiry_and_targets(self):
+        pool = app.NodePool(":memory:")
+        self.addCleanup(pool.close)
+        region = app.RegionClient(Mock(base="https://example.invalid", token="secret"))
+        http = Mock()
+        http.post.return_value.json.return_value = dict(regions=[42, 201], ttl=90)
+        with patch("delivery.time.monotonic", return_value=100):
+            region.refresh(http)
+        self.assertEqual({pool.target(region.current(120))[0] for _ in range(10)}, {42,201})
+        self.assertIsNone(region.current(191))
+        self.assertFalse(http.post.call_args.kwargs["allow_redirects"])

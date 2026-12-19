@@ -56,10 +56,10 @@ class NodePool:
             self.db.commit()
             self.commit_at = now + 5
 
-    def target(self):
+    def target(self, assigned=None):
         # Change the traversal prefix, leaving the remaining 152 bits random.
-        row = self.db.execute("SELECT region FROM coverage ORDER BY last_visit,visits,region LIMIT 1").fetchone()
-        region = row[0]
+        rows = self.db.execute("SELECT region FROM coverage ORDER BY last_visit,visits,region")
+        region = next(r[0] for r in rows if assigned is None or r[0] in assigned)
         self.db.execute("UPDATE coverage SET last_visit=?,visits=visits+1 WHERE region=?",
                         (self.clock(), region))
         return bytes([region]) + os.urandom(19)

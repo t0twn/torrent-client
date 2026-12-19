@@ -178,3 +178,37 @@ class Delivery:
             except (sqlite3.Error, OSError):
                 logging.warning("outbox storage unavailable, retrying")
                 time.sleep(5)
+
+
+class RegionClient:
+    """Publish immutable assignments without blocking the libtorrent thread."""
+    def __init__(self, delivery):
+        self.url = delivery.base + "/regions"
+        self.token = delivery.token
+        self.worker = uuid.uuid4().hex
+        self.snapshot = (0, None)
+
+    def refresh(self, http):
+        start = time.monotonic()
+        response = http.post(self.url, json={"worker": self.worker}, timeout=5,
+                             headers={"Authorization": "Bearer " + self.token},
+                             allow_redirects=False)
+        response.raise_for_status()
+        data = response.json()
+        regions = frozenset(data["regions"])
+        if not all(type(n) is int and 0 <= n < 256 for n in regions):
+            raise ValueError("invalid assignment")
+        self.snapshot = (start + min(90, int(data["ttl"])), regions)
+
+    def current(self, now):
+        expires, regions = self.snapshot
+        return regions if now < expires else None
+
+    def run(self):
+        with requests.Session() as http:
+            while True:
+                try:
+                    self.refresh(http)
+                except (requests.RequestException, KeyError, ValueError, TypeError):
+                    logging.warning("region heartbeat failed")
+                time.sleep(30)
