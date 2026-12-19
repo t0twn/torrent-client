@@ -134,3 +134,24 @@ class Stability(unittest.TestCase):
         self.assertEqual(sampler.interval,15)
         sampler.tune(None,True)
         self.assertGreater(sampler.interval,15)
+
+    def test_closer_contact_reuses_target_and_stops(self):
+        pool = app.NodePool(":memory:")
+        self.addCleanup(pool.close)
+        goal = bytes(20)
+        pool.target = Mock(return_value=goal)
+        s = app.Sampler(5,pool)
+        s.hop_limit = 1
+        s.refresh = 999
+        s.families = [4]
+        session = Mock()
+        ep = ("8.8.8.8",6881)
+        close = ("8.8.4.4",6881)
+        pool.observe(ep,"ff"*20)
+        s.tick(session,1)
+        s.response([dict(endpoint=close,nid="11"*20)],(ep,60,[]),2,Mock())
+        s.tick(session,6)
+        self.assertEqual(session.dht_sample_infohashes.call_args.args[0], close)
+        self.assertEqual(pool.target.call_count,1)
+        s.response([dict(endpoint=("1.1.1.1",6881),nid="01"*20)],(close,60,[]),7,Mock())
+        self.assertFalse(s.follow)

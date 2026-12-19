@@ -39,6 +39,8 @@ class NodePool:
             CREATE INDEX IF NOT EXISTS due_nodes ON nodes(due);
             CREATE INDEX IF NOT EXISTS last_seen_nodes ON nodes(last_seen);
         """)
+        if "burst" not in {r[1] for r in self.db.execute("PRAGMA table_info(observations)")}:
+            self.db.execute("ALTER TABLE observations ADD COLUMN burst INTEGER DEFAULT 0")
         if "quality" not in {r[1] for r in self.db.execute("PRAGMA table_info(nodes)")}:
             self.db.execute("ALTER TABLE nodes ADD COLUMN quality REAL NOT NULL DEFAULT 0.5")
         self.db.executemany("INSERT OR IGNORE INTO coverage(region) VALUES(?)", ((i,) for i in range(256)))
@@ -93,7 +95,12 @@ class NodePool:
             unique_peer_count=excluded.unique_peer_count,peer_tags=excluded.peer_tags""",
             (key, first, now, source, int(priority >= 2), count, peers))
         if 0 <= now-first <= 600 and priority >= 2:
-            return 5 if count >= 2 else priority + 1
+            if count >= 2:
+                self.db.execute("""UPDATE observations SET burst=1,
+                    likely_recent=CASE WHEN creation_date IS NULL OR creation_date BETWEEN ? AND ?
+                    THEN 1 ELSE 0 END WHERE hash=?""", (now-86400,now,key))
+                return 5
+            return priority + 1
         return priority
 
     def classify(self, key, created):
@@ -101,8 +108,8 @@ class NodePool:
         row = self.db.execute("SELECT * FROM observations WHERE hash=?", (key,)).fetchone()
         if not row:
             return
-        recent = bool(created and 0 <= now-created <= 86400)
-        probable = recent and 0 <= now-row["first_seen_at"] <= 3600 and row["unique_peer_count"] >= 2
+        recent = not created or 0 <= now-created <= 86400
+        probable = recent and row["burst"]
         self.db.execute("UPDATE observations SET creation_date=?,likely_recent=? WHERE hash=?",
                         (created or None, int(probable), key))
 
@@ -129,6 +136,12 @@ class NodePool:
             coalesce(n.queried,0) AS queried FROM coverage c LEFT JOIN
             (SELECT region,count(*) AS contacts,sum(requests>0) AS queried FROM nodes GROUP BY region) n
             USING(region) ORDER BY region""").fetchall()
+
+    def distance(self, endpoint, target):
+        row = self.db.execute("SELECT nid,due FROM nodes WHERE ip=? AND port=?",endpoint).fetchone()
+        if not row or row["due"] > self.clock():
+            return None
+        return int(row["nid"],16) ^ int.from_bytes(target,"big")
 
     def pick(self, family=None):
         # 40% quality, 30% unseen, 20% undersampled, 10% random.

@@ -159,7 +159,7 @@ class Discovery(unittest.TestCase):
         for _ in range(3):
             pool.observe_hash(key, 3, ("8.8.8.8", 6881))
         self.assertEqual(pool.observe_hash(key, 3, ("8.8.4.4", 6881)), 5)
-        for created, expected in [(0,0), (1,0), (200010,0), (199900,1)]:
+        for created, expected in [(0,1), (1,0), (200010,0), (199900,1)]:
             pool.classify(key, created)
             row = pool.db.execute("SELECT * FROM observations").fetchone()
             self.assertEqual(row["likely_recent"], expected)

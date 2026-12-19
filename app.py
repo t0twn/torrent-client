@@ -1142,6 +1142,9 @@ class Sampler:
         self.regions = None
         self.interval = self.base_interval = max(5, interval)
         self.pending = {}
+        self.routes = {}
+        self.follow = deque(maxlen=64)
+        self.hop_limit = max(0,min(8,env_int("SNIFF_TRAVERSAL_HOPS",3)))
         self.max_pending = max(1, min(16, env_int("SNIFF_SAMPLE_CONCURRENCY", 4)))
         self.timeout = max(5, env_int("SNIFF_SAMPLE_TIMEOUT", 20))
         self.outcomes = deque(maxlen=20)
@@ -1191,6 +1194,7 @@ class Sampler:
         for ep, start in list(self.pending.items()):
             if now-start >= self.timeout:
                 del self.pending[ep]
+                self.routes.pop(ep,None)
                 self.timeouts += 1
                 self.health[6 if ":" in ep[0] else 4]["timeouts"] += 1
                 self.pool.failed(ep)
@@ -1220,23 +1224,41 @@ class Sampler:
             if assigned is not None and not assigned:
                 return
             ep = None
-            for _ in self.families:
+            hops = 0
+            target = None
+            while self.follow:
+                candidate, goal, depth, bound = self.follow.popleft()
+                family = 6 if ":" in candidate[0] else 4
+                if family not in self.families or (assigned is not None and goal[0] not in assigned):
+                    continue
+                distance = self.pool.distance(candidate,goal)
+                if distance is not None and distance < bound:
+                    ep, target, hops = candidate, goal, depth
+                    break
+            for _ in ([] if ep else self.families):
                 family = self.families[self.family_cursor % len(self.families)]
                 self.family_cursor += 1
                 ep = self.pool.pick(family)
                 if ep:
                     break
             if ep and public_endpoint(*ep):
+                if target is None:
+                    target = self.pool.target(assigned)
+                distance = self.pool.distance(ep,target)
+                if distance is None:
+                    return
+                self.routes[ep] = (target,hops,distance)
                 self.pool.sent(ep)
                 self.pending[ep] = now
                 self.requests += 1
                 self.window[0] += 1
                 self.health[family]["sent"] += 1
                 try:
-                    session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target(assigned)))
+                    session.dht_sample_infohashes(ep, lt.sha1_hash(target))
                 except (RuntimeError, ValueError):
                     self.health[family]["errors"] += 1
                     self.pending.pop(ep)
+                    self.routes.pop(ep,None)
                     self.pool.failed(ep)
                     self.outcome(False)
             return
@@ -1258,9 +1280,11 @@ class Sampler:
         self.response(alert.nodes, info, now, discover)
 
     def response(self, nodes, info, now, publish):
+        route = best = None
         if info:
             endpoint, delay, samples = info
             start = self.pending.pop(endpoint, None)
+            route = self.routes.pop(endpoint,None)
             if (self.pool and start is None) or (not self.pool and endpoint not in self.cooldown):
                 return
             if hasattr(delay, "total_seconds"):
@@ -1284,8 +1308,14 @@ class Sampler:
             endpoint = public_endpoint(*node["endpoint"])
             if endpoint and self.pool:
                 self.pool.observe(endpoint, str(node["nid"]))
+                if route and route[1] < self.hop_limit:
+                    distance = self.pool.distance(endpoint,route[0])
+                    if distance is not None and distance < route[2] and (best is None or distance < best[0]):
+                        best = distance, endpoint
             elif endpoint and self.cooldown.get(endpoint, 0) <= now:
                 self.nodes[endpoint] = True
+        if best:
+            self.follow.append((best[1],route[0],route[1]+1,route[2]))
 
 
 class HistoryWorker:
@@ -1293,6 +1323,7 @@ class HistoryWorker:
     def __init__(self, directory, interval):
         self.directory = directory
         self.interval = interval
+        self.fresh = TTLCache(maxsize=32768,ttl=600)
         self.commands = queue.Queue(8192)
         self.control = queue.Queue(256)
         self.results = queue.Queue(2048)
@@ -1311,6 +1342,11 @@ class HistoryWorker:
 
     def observe_hash(self, key, priority, endpoint):
         self.submit("observe_hash", key, priority, endpoint)
+        if priority >= 2:
+            peers = self.fresh.setdefault(key,set())
+            if endpoint and len(peers)<2:
+                peers.add(endpoint)
+            return 5 if len(peers)>=2 else priority+1
         return priority
 
     def classify(self, key, created):
