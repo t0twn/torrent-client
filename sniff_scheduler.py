@@ -724,6 +724,7 @@ class SniffScheduler:
         cache_exists: bool = False,
         session_known: bool = False,
         priority: int = 0,
+        defer: bool = False,
     ) -> Admission:
         """Decide what to do with a freshly parsed `announce_peer`."""
 
@@ -763,7 +764,7 @@ class SniffScheduler:
             self.diagnostics.skip_cooldown += 1
             return Admission.SKIP_COOLDOWN
 
-        started = not self._queue and self._try_start(info_hash, now=now)
+        started = not defer and not self._queue and self._try_start(info_hash, now=now)
         if started:
             self.diagnostics.admitted_started += 1
             return Admission.ADMITTED_STARTED
@@ -1370,6 +1371,15 @@ class SniffScheduler:
                     self._enter_cooldown(info_hash, now=now)
                 # Otherwise: keep IN_FLIGHT, slot occupied.
         return result
+
+    def expire_lease(self, key, now):
+        c = self._running.get(key)
+        if c and c.state is CandidateState.IN_FLIGHT:
+            if c.handle is None:
+                self.on_async_add_failed(key, now=now)
+            else:
+                c.state = CandidateState.PENDING_REMOVAL
+                c.pending_removal_at = now
 
     def reconcile_missing(self, now, inventory):
         """Only release after two successful, separated native session snapshots."""

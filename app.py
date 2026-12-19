@@ -1546,6 +1546,7 @@ def admit(info_hash, priority):
         info_hash,
         cache_exists=cache_exists,
         session_known=session_known,
+        defer=bool(DELIVERY and DELIVERY.token),
         priority=max(4, priority) if len(PEERS.get(info_hash, ())) > 1 else priority,
     )
 
@@ -1838,6 +1839,8 @@ def _drive_sniff_scheduler(now):
     if scheduler is None:
         return
 
+    if DELIVERY is not None and DELIVERY.token:
+        DELIVERY.poll_leases(now,scheduler,_start_sniff_acquisition)
     if DELIVERY is not None and not DELIVERY.paused:
         DELIVERY.drain(admit)
 
@@ -1875,8 +1878,11 @@ def _drive_sniff_scheduler(now):
         cache_exists=_cache_exists,
         session_known=_session_known,
     )
-    for info_hash in promoted:
-        _start_sniff_acquisition(info_hash)
+    if DELIVERY is not None and DELIVERY.token:
+        DELIVERY.enqueue_claims(promoted, now)
+    else:
+        for info_hash in promoted:
+            _start_sniff_acquisition(info_hash)
 
     # Two-phase timeout removal: remove the handle from the session and
     # tracking maps, then ack to the scheduler so it can release the slot.

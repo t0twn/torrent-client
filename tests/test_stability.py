@@ -155,3 +155,23 @@ class Stability(unittest.TestCase):
         self.assertEqual(pool.target.call_count,1)
         s.response([dict(endpoint=("1.1.1.1",6881),nid="01"*20)],(close,60,[]),7,Mock())
         self.assertFalse(s.follow)
+
+    def test_claim_only_on_promotion(self):
+        out = self.outbox()
+        out.token = "secret"
+        q = SniffScheduler(SniffSchedulerConfig(max_concurrent_acquisitions=1))
+        for k in "ab":
+            q.on_announce(k, now=0, defer=True)
+        promoted,_ = q.tick(now=1)
+        out.enqueue_claims(promoted,1)
+        action,owner,keys = out.lease_commands.get_nowait()
+        self.assertEqual(keys, ["a"])
+        out.lease_results.put((action,owner,keys,set(),set(keys),1))
+        start = Mock()
+        out.poll_leases(2,q,start)
+        start.assert_called_once_with("a")
+        out.poll_leases(92,q,start)
+        self.assertEqual(out.lease_commands.get_nowait(),("renew",owner,keys))
+        q.on_sync_add_failure("a",now=93)
+        out.poll_leases(94,q,start)
+        self.assertEqual(out.lease_commands.get_nowait(),("release",owner,keys))

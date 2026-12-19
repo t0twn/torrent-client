@@ -27,6 +27,10 @@ class Delivery:
         self.inbox = queue.Queue(2048)
         self.results = queue.Queue(2048)
         self.waiting = {}
+        self.awaiting = {}
+        self.leases = {}
+        self.lease_commands = queue.Queue(128)
+        self.lease_results = queue.Queue(128)
         self.known = TTLCache(maxsize=65536, ttl=3600)
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS pending(
@@ -68,7 +72,7 @@ class Delivery:
         return n, size
 
     def start(self):
-        for target in (self.lookup_loop, self.send_loop):
+        for target in [self.lookup_loop, self.send_loop] + ([self.lease_loop] if self.token else []):
             threading.Thread(target=target, daemon=True).start()
 
     def put(self, payload, data):
@@ -129,14 +133,14 @@ class Delivery:
                 self.metrics.record("lookup_error")
         return pending
 
-    def coordinate(self, http, keys):
+    def coordinate(self, http, keys, owner=None):
         if not self.token:
             return self.lookup(http, keys), set()
         # Unique per request so re-announces cannot renew a stale lease.
         try:
             response = http.post(self.base + "/claim", timeout=4, allow_redirects=False,
                                  headers={"Authorization": "Bearer " + self.token},
-                                 json={"owner": uuid.uuid4().hex, "info_hashes": keys})
+                                 json={"owner": owner or uuid.uuid4().hex, "info_hashes": keys})
             response.raise_for_status()
             result = response.json()
             known = set(result["existing"])
@@ -159,21 +163,102 @@ class Delivery:
                 except queue.Empty:
                     break
             try:
-                if self.token:
-                    with closing(sqlite3.connect(self.path)) as db:
-                        marks = ",".join("?" for _ in keys)
-                        pending = {r[0] for r in db.execute(
-                            f"SELECT hash FROM pending WHERE hash IN ({marks})", keys)}
-                else:
-                    pending = set()
-                remaining = [k for k in keys if k not in pending]
-                known, busy = self.coordinate(http, remaining) if remaining else (set(), set())
-                busy.update(pending)
+                known, busy = self.lookup(http, keys), set()
             except sqlite3.Error:
                 self.metrics.record("lookup_error")
                 known, busy = set(), set(keys)
             for key in keys:
                 self.results.put((key, "busy" if key in busy else key in known))
+
+    def enqueue_claims(self, keys, now):
+        for offset in range(0, len(keys), 128):
+            group = keys[offset:offset+128]
+            owner = uuid.uuid4().hex
+            for key in group:
+                self.awaiting[key] = (owner, now)
+            self._command("claim", owner, group)
+
+    def _command(self, action, owner, keys):
+        try:
+            self.lease_commands.put_nowait((action,owner,keys))
+        except queue.Full:
+            self.metrics.record("lookup_drop")
+
+    def lease_loop(self):
+        with requests.Session() as http:
+            while True:
+                action, owner, keys = self.lease_commands.get()
+                start = time.monotonic()
+                if action == "claim":
+                    known, busy = self.coordinate(http, keys, owner)
+                    won = set(keys) - busy - known
+                else:
+                    try:
+                        response = http.post(self.base+"/leases", timeout=4, allow_redirects=False,
+                            headers={"Authorization":"Bearer "+self.token},
+                            json=dict(action=action, owner=owner, info_hashes=keys))
+                        response.raise_for_status()
+                        if action == "release":
+                            continue
+                        won = set(response.json()["renewed"]).intersection(keys)
+                        known = set()
+                    except (requests.RequestException, KeyError, ValueError, TypeError):
+                        self.metrics.record("lookup_error")
+                        continue
+                self.lease_results.put((action, owner, keys, known, won, start))
+
+    def poll_leases(self, now, scheduler, start_task):
+        from sniff_scheduler import CandidateState
+        groups = {}
+        def schedule(action, owner, key):
+            groups.setdefault((action,owner),[]).append(key)
+        for key, (owner, when) in list(self.awaiting.items()):
+            if now-when >= 15:
+                del self.awaiting[key]
+                scheduler.on_sync_add_failure(key, now=now)
+        while True:
+            try:
+                action, owner, keys, known, won, sent = self.lease_results.get_nowait()
+            except queue.Empty:
+                break
+            for key in keys:
+                if action == "renew":
+                    if self.leases.get(key, (None,))[0] == owner and key in won:
+                        self.leases[key] = (owner,sent,sent+90)
+                    continue
+                if self.awaiting.get(key,(None,))[0] != owner:
+                    if key in won:
+                        schedule("release",owner,key)
+                    continue
+                del self.awaiting[key]
+                if key in known:
+                    self.known[key] = True
+                    self.metrics.record("lookup_skip")
+                if key not in won or self.paused or not scheduler.is_active_owner(key):
+                    if key in won:
+                        schedule("release",owner,key)
+                    elif key not in known:
+                        self.busy[key] = True
+                        self.metrics.record("claim_busy")
+                    scheduler.on_sync_add_failure(key, now=now)
+                    continue
+                self.leases[key] = (owner,sent,sent+90)
+                start_task(key)
+        for key,(owner,sent,renew_at) in list(self.leases.items()):
+            state = scheduler.state_of(key)
+            if not scheduler.is_active_owner(key):
+                # Completed transfers retain a short bridge to durable upload.
+                if state is not None:
+                    schedule("release",owner,key)
+                del self.leases[key]
+            elif now-sent >= 225:
+                scheduler.expire_lease(key,now)
+                del self.leases[key]
+            elif now >= renew_at:
+                schedule("renew", owner, key)
+                self.leases[key] = (owner,sent,now+30)
+        for (action,owner), keys in groups.items():
+            self._command(action,owner,keys)
 
     def _send(self, db, http, batch, single):
         try:
