@@ -1602,17 +1602,17 @@ def _start_sniff_acquisition(info_hash):
     """Call ``add_torrent`` for a scheduler-admitted hash.
 
     Reports sync failures back to the scheduler so its in-flight slot is
-    released. Exceptions propagate; the caller (alert loop) will catch
-    them in the normal way.
+    released. Isolate failed starts so later promotions still run.
     """
 
     logging.debug("starting sniff acquisition")
     try:
         accepted = add_torrent(info_hash)
-    except Exception:
+    except Exception as exc:
         if SNIFF_SCHEDULER is not None:
             SNIFF_SCHEDULER.on_sync_add_failure(info_hash)
-        raise
+        logging.warning("sniff acquisition rejected: %s", type(exc).__name__)
+        return
     if not accepted and SNIFF_SCHEDULER is not None:
         SNIFF_SCHEDULER.on_sync_add_failure(info_hash)
 

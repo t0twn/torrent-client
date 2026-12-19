@@ -305,7 +305,10 @@ class Delivery:
             code = getattr(getattr(exc, "response", None), "status_code", None)
             with db:
                 for key, _, attempts, _ in batch:
-                    dead = single and (code in (400, 413, 422) or attempts+1 >= self.max_attempts)
+                    # A transport outage or 5xx must never exhaust a valid item.
+                    malformed = not isinstance(exc, requests.RequestException) or isinstance(exc, requests.exceptions.JSONDecodeError)
+                    dead = single and (code in (400, 413, 422) or
+                                       (malformed and attempts+1 >= self.max_attempts))
                     db.execute("UPDATE pending SET attempts=attempts+1,due=?,state=? WHERE hash=?",
                                (time.time()+2**min(attempts+1,11), "dead" if dead else "ready", key))
                     if dead:

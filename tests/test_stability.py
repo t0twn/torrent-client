@@ -225,3 +225,48 @@ app.main()
                 self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0],20)
             with sqlite3.connect(d+"/discovery.sqlite3") as db:
                 self.assertGreater(db.execute("SELECT sum(windows) FROM hourly").fetchone()[0],0)
+
+    def test_day_offline_then_restart(self):
+        import sqlite3
+        import requests
+        out = self.outbox()
+        key = "ac"*20
+        http = Mock()
+        http.post.side_effect = requests.ConnectionError()
+        epoch = 1800000000
+        with patch("delivery.time.time", return_value=epoch) as clock:
+            out.put({"info_hash":key}, b"metadata")
+            for minute in range(0, 1440, 5):
+                clock.return_value = epoch + minute*60
+                out.flush(http)
+            self.assertGreater(http.post.call_count, out.max_attempts)
+            with sqlite3.connect(out.path) as db:
+                self.assertEqual(db.execute("SELECT state FROM pending").fetchone()[0], "ready")
+            out = app.Delivery(out.base, out.directory, app.StorageMetrics())
+            clock.return_value += 3600
+            http.post.side_effect = None
+            http.post.return_value.status_code = 201
+            http.post.return_value.json.return_value = dict(status="created", info_hash=key)
+            out.flush(http)
+            self.assertEqual(out.refresh_pressure(), (0,0))
+            self.assertEqual(out.metrics.consume(with_cohorts=True)["cohorts"], {epoch:[1,0]})
+
+    def test_disk_reserve(self):
+        out = self.outbox()
+        with patch("delivery.shutil.disk_usage", return_value=Mock(free=out.reserve-1)):
+            with self.assertRaises(OSError):
+                out.put({"info_hash":"ab"*20}, b"data")
+            self.assertTrue(out.paused)
+        self.assertEqual(out.refresh_pressure(), (0,0))
+        self.assertFalse(out.paused)
+
+    def test_failed_native_add_does_not_abort_promotions(self):
+        q = SniffScheduler(SniffSchedulerConfig())
+        with patch.object(app, "SNIFF_SCHEDULER", q), patch.object(
+                app, "add_torrent", side_effect=[RuntimeError(), True]) as add:
+            for key in ("a", "b"):
+                q.on_announce(key)
+                app._start_sniff_acquisition(key)
+        self.assertEqual(add.call_count, 2)
+        self.assertEqual(q.in_flight_count(), 1)
+        self.assertTrue(q.is_active_owner("b"))
