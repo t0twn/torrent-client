@@ -2,6 +2,7 @@ services:
   torrent-client:
     image: t0twn/torrent-client:latest
     restart: unless-stopped
+    stop_grace_period: 90s
     env_file:
       - path: ./env/default.env
         required: false

@@ -13,6 +13,8 @@ class NodePool:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS cohorts(
+                hour INTEGER PRIMARY KEY, created INTEGER, skipped INTEGER);
             CREATE TABLE IF NOT EXISTS hourly(
                 hour INTEGER PRIMARY KEY, windows INTEGER, requests INTEGER, responses INTEGER,
                 samples INTEGER, novel INTEGER, created INTEGER, skipped INTEGER, failed INTEGER,
@@ -199,6 +201,12 @@ class NodePool:
             (hour, 1, requests, responses, samples, novel, storage["created"], storage["skipped"],
              storage["failed"], scheduler["metadata_success"], scheduler["metadata_timeout"],
              scheduler["drop_queue_full"] + storage["lookup_drop"]))
+        for stamp,(created,skipped) in storage.get("cohorts",{}).items():
+            if stamp:
+                self.db.execute("""INSERT INTO cohorts VALUES(?,?,?) ON CONFLICT(hour) DO UPDATE SET
+                    created=created+excluded.created,skipped=skipped+excluded.skipped""",
+                    (stamp,created,skipped))
+        self.db.execute("DELETE FROM cohorts WHERE hour<=?", (hour-30*86400,))
         self.db.execute("DELETE FROM hourly WHERE hour<=?", (hour-30*86400,))
         self.db.commit()
         if sampler:
@@ -212,6 +220,9 @@ class NodePool:
 def trend(db, hour):
     """Require comparable activity before calling a drop in insert yield a decline."""
     def period(start, end):
+        if db.execute("SELECT 1 FROM cohorts LIMIT 1").fetchone():
+            return db.execute("""SELECT count(*),sum(c.created+c.skipped),sum(c.created),sum(h.failed),sum(h.dropped)
+                FROM cohorts c JOIN hourly h USING(hour) WHERE c.hour>=? AND c.hour<?""", (start,end)).fetchone()
         return db.execute("""SELECT count(*),sum(acquired),sum(created),sum(failed),sum(dropped)
             FROM hourly WHERE hour>=? AND hour<?""", (start, end)).fetchone()
     old = period(hour-86400, hour-10800)

@@ -27,7 +27,7 @@ requires = ["setuptools>=80"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["app", "management", "sniff_scheduler", "torrentctl", "delivery", "discovery", "cache_store"]
+py-modules = ["app", "management", "sniff_scheduler", "torrentctl", "delivery", "discovery", "cache_store","workers"]
 
 [dependency-groups]
 dev = []

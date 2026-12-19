@@ -10,4 +10,4 @@ COPY . .
 RUN pip install --no-cache-dir uv \
     && uv sync --project /app --no-dev --no-cache
 
-CMD ["uv", "run", "app.py"]
+CMD ["/app/.venv/bin/python", "app.py"]

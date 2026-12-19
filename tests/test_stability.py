@@ -175,3 +175,53 @@ class Stability(unittest.TestCase):
         q.on_sync_add_failure("a",now=93)
         out.poll_leases(94,q,start)
         self.assertEqual(out.lease_commands.get_nowait(),("release",owner,keys))
+
+    def test_supervisor_marks_failure(self):
+        from workers import Workers
+        group = Workers()
+        group.start(Mock(side_effect=RuntimeError), "failed").join(1)
+        self.assertTrue(group.failure.is_set())
+        group.close()
+
+    def test_ack_is_not_replayed_on_cache_error(self):
+        out = self.outbox()
+        out.put({"info_hash":"ab"*20},b"abc")
+        http = Mock()
+        http.post.return_value.json.return_value = dict(status="ok",created=1,skipped=0,total=1)
+        with patch.object(app.cache_store,"write",side_effect=OSError):
+            out.flush(http)
+        out.flush(http)
+        self.assertEqual(http.post.call_count,1)
+        window = out.metrics.consume(with_cohorts=True)
+        self.assertEqual(list(window["cohorts"].values()),[[1,0]])
+
+    def test_sigterm_drains_real_metadata(self):
+        import os, subprocess, sys, tempfile, sqlite3
+        if os.name != "posix":
+            self.skipTest("POSIX signal semantics")
+        code = """
+import app, os, signal, libtorrent as lt
+original = app.init_settings
+app.init_settings = lambda: dict(original(),enable_ip_notifier=False,enable_lsd=False,
+                                 enable_natpmp=False,enable_upnp=False,dht_bootstrap_nodes="")
+app.Delivery.send_loop = lambda self: app.workers.stopping.wait(30)
+def enqueue():
+    for i in range(20):
+        ti = lt.torrent_info({b'info':{b'name':str(i).encode(), b'length':1,
+                                  b'piece length':16384, b'pieces':b'x'*20}})
+        app.METADATA_QUEUE.put((ti, str(ti.info_hashes().v1),0))
+    os.kill(os.getpid(),signal.SIGTERM)
+app.check_status = enqueue
+app.main()
+"""
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, TORRENT_DIR=d, MANAGEMENT_PORT="0", TORRENT_CLAIM_TOKEN="",
+                       TORRENT_STORAGE_ENDPOINT="http://127.0.0.1:1/api/torrents",
+                       OUTBOX_MIN_FREE_BYTES="0", PYTHONPATH=os.path.dirname(app.__file__)+os.pathsep+os.getenv("PYTHONPATH",""))
+            r = subprocess.run([sys.executable,"-c",code,"--listen-interface","127.0.0.1","--port","0"],
+                               cwd=d,env=env,capture_output=True,text=True,timeout=20)
+            self.assertEqual(r.returncode,0,r.stderr[-1000:])
+            with sqlite3.connect(d+"/outbox.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending").fetchone()[0],20)
+            with sqlite3.connect(d+"/discovery.sqlite3") as db:
+                self.assertGreater(db.execute("SELECT sum(windows) FROM hourly").fetchone()[0],0)

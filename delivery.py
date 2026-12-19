@@ -2,6 +2,7 @@
 import json
 import shutil
 import cache_store
+from workers import workers
 import uuid
 import logging
 import os
@@ -41,6 +42,8 @@ class Delivery:
             cols = {r[1] for r in db.execute("PRAGMA table_info(pending)")}
             if "state" not in cols:
                 db.execute("ALTER TABLE pending ADD COLUMN state TEXT DEFAULT 'ready'")
+            if "cohort" not in cols:
+                db.execute("ALTER TABLE pending ADD COLUMN cohort INTEGER DEFAULT 0")
             db.executescript("""
                 CREATE INDEX IF NOT EXISTS pending_state ON pending(state,due);
                 CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY, n INTEGER, size INTEGER);
@@ -73,7 +76,7 @@ class Delivery:
 
     def start(self):
         for target in [self.lookup_loop, self.send_loop] + ([self.lease_loop] if self.token else []):
-            threading.Thread(target=target, daemon=True).start()
+            workers.start(target)
 
     def put(self, payload, data):
         encoded = json.dumps(payload)
@@ -87,8 +90,8 @@ class Delivery:
                     or shutil.disk_usage(self.directory).free < self.reserve+delta):
                 self.paused = True
                 raise OSError("outbox capacity reached")
-            db.execute("INSERT INTO pending(hash,payload,data) VALUES(?,?,?)",
-                       (payload["info_hash"], encoded, data))
+            db.execute("INSERT INTO pending(hash,payload,data,cohort) VALUES(?,?,?,?)",
+                       (payload["info_hash"], encoded, data, int(time.time()//3600)*3600))
         self.refresh_pressure()
 
     def submit(self, key, priority):
@@ -154,8 +157,12 @@ class Delivery:
 
     def lookup_loop(self):
         http = requests.Session()
-        while True:
-            keys = [self.inbox.get()]
+        while not workers.stopping.is_set():
+            workers.beat()
+            try:
+                keys = [self.inbox.get(timeout=.5)]
+            except queue.Empty:
+                continue
             time.sleep(.05)
             for _ in range(127):
                 try:
@@ -168,7 +175,12 @@ class Delivery:
                 self.metrics.record("lookup_error")
                 known, busy = set(), set(keys)
             for key in keys:
-                self.results.put((key, "busy" if key in busy else key in known))
+                while not workers.stopping.is_set():
+                    try:
+                        self.results.put((key, "busy" if key in busy else key in known),timeout=.5)
+                        break
+                    except queue.Full:
+                        continue
 
     def enqueue_claims(self, keys, now):
         for offset in range(0, len(keys), 128):
@@ -186,8 +198,12 @@ class Delivery:
 
     def lease_loop(self):
         with requests.Session() as http:
-            while True:
-                action, owner, keys = self.lease_commands.get()
+            while not workers.stopping.is_set():
+                workers.beat()
+                try:
+                    action, owner, keys = self.lease_commands.get(timeout=.5)
+                except queue.Empty:
+                    continue
                 start = time.monotonic()
                 if action == "claim":
                     known, busy = self.coordinate(http, keys, owner)
@@ -205,7 +221,12 @@ class Delivery:
                     except (requests.RequestException, KeyError, ValueError, TypeError):
                         self.metrics.record("lookup_error")
                         continue
-                self.lease_results.put((action, owner, keys, known, won, start))
+                while not workers.stopping.is_set():
+                    try:
+                        self.lease_results.put((action, owner, keys, known, won, start),timeout=.5)
+                        break
+                    except queue.Full:
+                        continue
 
     def poll_leases(self, now, scheduler, start_task):
         from sniff_scheduler import CandidateState
@@ -283,7 +304,7 @@ class Delivery:
         except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
             code = getattr(getattr(exc, "response", None), "status_code", None)
             with db:
-                for key, _, attempts in batch:
+                for key, _, attempts, _ in batch:
                     dead = single and (code in (400, 413, 422) or attempts+1 >= self.max_attempts)
                     db.execute("UPDATE pending SET attempts=attempts+1,due=?,state=? WHERE hash=?",
                                (time.time()+2**min(attempts+1,11), "dead" if dead else "ready", key))
@@ -293,20 +314,22 @@ class Delivery:
             return
         with db:
             db.executemany("UPDATE pending SET state='acked',due=0 WHERE hash=?", [(r[0],) for r in batch])
-        self.metrics.record("created", created)
-        self.metrics.record("skipped", len(batch)-created)
+        self.metrics.ack(batch[0][3], created, len(batch)-created)
 
     def flush(self, http):
         self.refresh_pressure()
         with closing(sqlite3.connect(self.path)) as db:
             # Never let continuous new work hide due retries. Fetch blobs only after ACK.
             now = time.time()
-            query = "SELECT hash,payload,attempts FROM pending WHERE state='ready' AND due<=? AND "
+            query = "SELECT hash,payload,attempts,cohort FROM pending WHERE state='ready' AND due<=? AND "
             retries = db.execute(query+"attempts>0 ORDER BY due LIMIT 4", (now,)).fetchall()
             fresh = db.execute(query+"attempts=0 ORDER BY due LIMIT ?", (now,16-len(retries))).fetchall()
             if fresh:
-                self._send(db, http, fresh, False)
+                # Do not split aggregate ACK counts across acquisition hours.
+                self._send(db, http, [r for r in fresh if r[3]==fresh[0][3]], False)
             for row in retries:
+                if workers.stopping.is_set():
+                    break
                 self._send(db, http, [row], True)
             keys = db.execute("SELECT hash FROM pending WHERE state='acked' AND due<=? ORDER BY due LIMIT 16",
                               (time.time(),)).fetchall()
@@ -326,13 +349,14 @@ class Delivery:
 
     def send_loop(self):
         http = requests.Session()
-        while True:
+        while not workers.stopping.is_set():
+            workers.beat()
             try:
                 if not self.flush(http):
-                    time.sleep(1)
+                    workers.stopping.wait(1)
             except (sqlite3.Error, OSError):
                 logging.warning("outbox storage unavailable, retrying")
-                time.sleep(5)
+                workers.stopping.wait(5)
 
 
 class RegionClient:
@@ -361,9 +385,10 @@ class RegionClient:
 
     def run(self):
         with requests.Session() as http:
-            while True:
+            while not workers.stopping.is_set():
+                workers.beat()
                 try:
                     self.refresh(http)
                 except (requests.RequestException, KeyError, ValueError, TypeError):
                     logging.warning("region heartbeat failed")
-                time.sleep(30)
+                workers.stopping.wait(30)

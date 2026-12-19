@@ -3,6 +3,8 @@
 import os
 import ipaddress
 import cache_store
+import signal
+from workers import workers
 from cachetools import TTLCache
 import sys
 import time
@@ -364,15 +366,27 @@ def assemble_torrent_db_object(torrent_info):
 class StorageMetrics:
     def __init__(self):
         self.lock = threading.Lock()
+        self.cohorts = {}
         self.counts = dict(created=0, skipped=0, failed=0, lookup_skip=0, lookup_drop=0, lookup_error=0, claim_busy=0)
 
     def record(self, status, count=1):
         with self.lock:
             self.counts[status or "failed"] += count
 
-    def consume(self):
+    def ack(self, hour, created, skipped):
+        with self.lock:
+            self.counts["created"] += created
+            self.counts["skipped"] += skipped
+            totals = self.cohorts.setdefault(hour, [0,0])
+            totals[0] += created
+            totals[1] += skipped
+
+    def consume(self, with_cohorts=False):
         with self.lock:
             result = self.counts.copy()
+            if with_cohorts:
+                result["cohorts"] = self.cohorts
+            self.cohorts = {}
             self.counts = dict.fromkeys(result, 0)
         result["duplicate_ratio"] = round(result["skipped"] / max(1, result["created"] + result["skipped"]), 4)
         return result
@@ -948,8 +962,13 @@ def metadata_worker():
     alert-loop thread.
     """
 
-    while True:
-        item = METADATA_QUEUE.get()
+    while not workers.stopping.is_set() or not METADATA_QUEUE.empty():
+        workers.beat()
+        try:
+            item = METADATA_QUEUE.get(timeout=.25)
+        except queue.Empty:
+            continue
+        success = False
         # Backwards compatibility: older code queued (torrent_file, info_hash);
         # newer code queues (torrent_file, info_hash, job_id).
         if len(item) == 3:
@@ -1116,9 +1135,14 @@ def cleanup_old_cache_files(days=7):
 
 
 def cache_cleanup_loop():
-    while True:
-        time.sleep(_seconds_until_next_cleanup())
-        cleanup_old_cache_files()
+    while not workers.stopping.is_set():
+        workers.beat()
+        delay = _seconds_until_next_cleanup()
+        if not workers.stopping.wait(min(30, delay)) and delay <= 30:
+            try:
+                cleanup_old_cache_files()
+            except (OSError, sqlite3.Error):
+                logging.warning("cache cleanup failed")
 
 
 PEERS = TTLCache(maxsize=4096, ttl=180)
@@ -1331,8 +1355,7 @@ class HistoryWorker:
         self.next_tick = 0
         self.regions = None
         self.stopping = threading.Event()
-        self.thread = threading.Thread(target=self.run, daemon=True, name="discovery")
-        self.thread.start()
+        self.thread = workers.start(self.run, "discovery", self.stopping)
 
     def submit(self, name, *args, control=False):
         try:
@@ -1385,6 +1408,7 @@ class HistoryWorker:
         sampler = Sampler(self.interval,pool) if self.interval > 0 else None
         try:
             while not self.stopping.is_set() or not self.commands.empty() or not self.control.empty():
+                workers.beat()
                 try:
                     try:
                         action,args = self.control.get_nowait()
@@ -1960,8 +1984,8 @@ def _drive_sniff_scheduler(now):
 
     snapshot = scheduler.maybe_emit_diagnostics(now=now)
     if snapshot:
-        storage = STORAGE_METRICS.consume()
-        logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in storage.items()))
+        storage = STORAGE_METRICS.consume(with_cohorts=DELIVERY is not None)
+        logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in storage.items() if k != "cohorts"))
         if HISTORY is not None:
             busy = (snapshot["queued"] >= scheduler.config.max_queue_size*.8
                     or HISTORY.commands.qsize() >= HISTORY.commands.maxsize*.8
@@ -1979,8 +2003,11 @@ def alert_handle():
     next_render = 0.0
     next_status_update = 0.0
 
-    while ALIVE:
+    while ALIVE and not STOP_REQUESTED.is_set():
         now = time.monotonic()
+        if not workers.healthy(now):
+            logging.error("worker unhealthy, draining process for restart")
+            break
         if now >= next_render:
             check_status()
             next_render = now + STATUS_RENDER_INTERVAL
@@ -2080,7 +2107,16 @@ def alert_handle():
 
 # -------------------- main --------------------
 
+STOP_REQUESTED = threading.Event()
+
+
+def request_shutdown(signum, frame):
+    STOP_REQUESTED.set()
+
+
 def main():
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
     global OPTIONS
     global SESSION
     global CONSOLE
@@ -2116,7 +2152,7 @@ def main():
             sys.exit()
 
     # 读取 tracker 列表（失败不会中断）
-    TRACKERS = read_best_trackers()
+    TRACKERS = read_best_trackers() if OPTIONS.download_mode else []
 
     # 用 TTL 去重 info_hash，并严格限制 libtorrent session 的 torrent 数量
     TORRENTS = TTLDict(maxsize=MAX_TORRENTS, ttl=TORRENT_TTL)
@@ -2239,25 +2275,31 @@ def main():
         DELIVERY.start()
         if SAMPLER and DELIVERY.token and env_int("SNIFF_COORDINATE_REGIONS", 1):
             SAMPLER.regions = RegionClient(DELIVERY)
-            threading.Thread(target=SAMPLER.regions.run, daemon=True).start()
+            workers.start(SAMPLER.regions.run,"regions")
 
-    metadata_thread = threading.Thread(target=metadata_worker, daemon=True)
-    metadata_thread.start()
+    workers.start(metadata_worker)
+    workers.start(cache_cleanup_loop)
 
-    # 每日清理过期缓存
-    cleanup_thread = threading.Thread(target=cache_cleanup_loop, daemon=True)
-    cleanup_thread.start()
-
-    # 启动时如果命令行带了 torrent/magnet，就进入下载模式
     for torrent in args:
         OPTIONS.download_mode = 1
         management_service.mode = "download"
         add_torrent(torrent)
 
-    alert_handle()
-    if MANAGEMENT_SERVER:
-        MANAGEMENT_SERVER.shutdown()
-        MANAGEMENT_SERVER.server_close()
+    try:
+        alert_handle()
+    finally:
+        if MANAGEMENT_SERVER:
+            MANAGEMENT_SERVER.shutdown()
+            MANAGEMENT_SERVER.server_close()
+        workers.close()
+        if HISTORY:
+            if SNIFF_SCHEDULER is not None:
+                HISTORY.submit("window", STORAGE_METRICS.consume(with_cohorts=DELIVERY is not None),
+                               SNIFF_SCHEDULER.diagnostics.consume(), False, control=True)
+            HISTORY.close()
+        logging.info("shutdown complete: unfinished_metadata=%d", METADATA_QUEUE.unfinished_tasks)
+    if workers.failure.is_set():
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':
