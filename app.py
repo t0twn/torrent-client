@@ -1131,15 +1131,37 @@ def public_endpoint(ip, port):
 
 
 class Sampler:
-    """BEP 51. One outbound sample at a time per interval, with bounded state."""
+    """Rate-limited BEP 51 sampling with per-endpoint backoff."""
     def __init__(self, interval, pool=None):
         self.pool = pool
-        self.interval = max(5, interval)
+        self.interval = self.base_interval = max(5, interval)
+        self.pending = {}
+        self.max_pending = max(1, min(16, env_int("SNIFF_SAMPLE_CONCURRENCY", 4)))
+        self.timeout = max(5, env_int("SNIFF_SAMPLE_TIMEOUT", 20))
+        self.outcomes = deque(maxlen=20)
+        self.requests = self.replies = self.timeouts = 0
         self.refresh = self.next_query = 0
         self.nodes = TTLCache(maxsize=2048, ttl=1800)
         self.cooldown = TTLCache(maxsize=8192, ttl=86400)
 
+    def outcome(self, success, novel=0):
+        self.outcomes.append((success, novel))
+        if len(self.outcomes) < 10:
+            return
+        rate = sum(ok for ok, _ in self.outcomes) / len(self.outcomes)
+        if rate < .3:
+            self.interval = min(self.base_interval*4, self.interval*2)
+        elif rate > .7 and any(n for _, n in self.outcomes):
+            self.interval = max(5, self.interval*.8)
+        self.outcomes.clear()
+
     def tick(self, session, now):
+        for ep, start in list(self.pending.items()):
+            if now-start >= self.timeout:
+                del self.pending[ep]
+                self.timeouts += 1
+                self.pool.failed(ep)
+                self.outcome(False)
         if self.pool:
             self.pool.maintain()
         if now >= self.refresh:
@@ -1152,15 +1174,21 @@ class Sampler:
             for raw in ids:
                 if isinstance(raw, bytes) and len(raw) in (20, 24, 36):
                     session.dht_live_nodes(lt.sha1_hash(raw[:20]))
-        if now < self.next_query:
+        if now < self.next_query or len(self.pending) >= self.max_pending:
             return
         self.next_query = now + self.interval
         if self.pool:
             ep = self.pool.pick()
             if ep and public_endpoint(*ep):
                 self.pool.sent(ep)
-                self.cooldown[ep] = now + 3600
-                session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target()))
+                self.pending[ep] = now
+                self.requests += 1
+                try:
+                    session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target()))
+                except (RuntimeError, ValueError):
+                    self.pending.pop(ep)
+                    self.pool.failed(ep)
+                    self.outcome(False)
             return
         while self.nodes:
             endpoint, _ = self.nodes.popitem()
@@ -1175,7 +1203,8 @@ class Sampler:
             return
         if isinstance(alert, lt.dht_sample_infohashes_alert):
             endpoint = tuple(alert.endpoint)
-            if endpoint not in self.cooldown:
+            start = self.pending.pop(endpoint, None)
+            if (self.pool and start is None) or (not self.pool and endpoint not in self.cooldown):
                 return
             delay = alert.interval
             if hasattr(delay, "total_seconds"):
@@ -1184,7 +1213,9 @@ class Sampler:
             hashes = [str(h) for h in list(alert.samples)[:256]]
             if self.pool:
                 novel = self.pool.samples(endpoint, hashes)
-                self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel)
+                self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel, max(0, now-start))
+                self.replies += 1
+                self.outcome(True, novel)
             for sample in hashes:
                 discover(sample, 1)
         for node in alert.nodes:

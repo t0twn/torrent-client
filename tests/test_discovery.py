@@ -83,3 +83,30 @@ class Discovery(unittest.TestCase):
         self.assertEqual(pool.samples(ep, ["a"]), 0)
         stats = pool.coverage()[239]
         self.assertEqual((stats["samples"], stats["novel"], stats["queried"]), (4, 2, 1))
+
+    def test_quality_timeout_and_adaptive_limits(self):
+        pool = app.NodePool(":memory:", clock=lambda: 10000)
+        self.addCleanup(pool.close)
+        ep = ("8.8.8.8", 6000)
+        other = ("8.8.4.4", 6000)
+        for address, unique in ((ep, 10), (other, 0)):
+            pool.observe(address, "ab"*20)
+            pool.sent(address)
+            pool.replied(address, 0, 10, unique)
+        self.assertEqual(pool.pick(), ep)
+        s = app.Sampler(15, pool)
+        s.max_pending = 1
+        session = Mock()
+        session.save_state.return_value = {}
+        s.tick(session, 0)
+        s.tick(session, 16)
+        self.assertEqual(len(s.pending), 1)
+        self.assertEqual(session.dht_sample_infohashes.call_count, 1)
+        s.tick(session, 21)
+        self.assertEqual(s.timeouts, 1)
+        for _ in range(99):
+            s.outcome(False)
+        self.assertEqual(s.interval, 60)
+        for _ in range(150):
+            s.outcome(True, 2)
+        self.assertEqual(s.interval, 5)

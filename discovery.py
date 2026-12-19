@@ -33,6 +33,7 @@ class NodePool:
         self.db.commit()
         self.maintenance = 0
         self.commit_at = 0
+        self.turn = 0
 
     def observe(self, endpoint, nid):
         ip, port = endpoint
@@ -79,10 +80,26 @@ class NodePool:
             (SELECT region,count(*) AS contacts,sum(requests>0) AS queried FROM nodes GROUP BY region) n
             USING(region) ORDER BY region""").fetchall()
 
-    def pick(self):
-        row = self.db.execute("SELECT ip,port FROM nodes WHERE due<=? ORDER BY due LIMIT 1",
-                              (self.clock(),)).fetchone()
+    def pick(self, family=None):
+        # 40% quality, 30% unseen, 20% undersampled, 10% random.
+        strategy = (0, 1, 2, 0, 1, 0, 2, 1, 0, 3)[self.turn % 10]
+        self.turn += 1
+        order = (
+            """(n.replies+1.0)/(n.requests+2) * (n.novel+1.0)/(n.samples+2)
+                / (1+n.failures+n.latency/10) DESC""",
+            "(n.requests=0) DESC, n.first_seen",
+            "c.replies, n.requests",
+            "random()",
+        )[strategy]
+        row = self.db.execute(f"""SELECT ip,port FROM nodes n JOIN coverage c USING(region)
+            WHERE n.due<=? AND (? IS NULL OR n.family=?)
+            ORDER BY {order}, n.sampled LIMIT 1""", (self.clock(), family, family)).fetchone()
         return tuple(row) if row else None
+
+    def failed(self, ep):
+        self.db.execute("""UPDATE nodes SET failures=failures+1,
+            due=max(due,? + min(86400,3600*(1 << min(failures,5))))
+            WHERE ip=? AND port=?""", (self.clock(), *ep))
 
     def sent(self, ep):
         now = self.clock()
