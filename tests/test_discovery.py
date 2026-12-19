@@ -106,7 +106,8 @@ class Discovery(unittest.TestCase):
         self.assertEqual(s.timeouts, 1)
         for _ in range(99):
             s.outcome(False)
-        self.assertEqual(s.interval, 60)
+        # Peer failures alone must not throttle unrelated nodes.
+        self.assertEqual(s.interval, 15)
         for _ in range(150):
             s.outcome(True, 2)
         self.assertEqual(s.interval, 5)

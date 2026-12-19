@@ -39,11 +39,13 @@ class NodePool:
             CREATE INDEX IF NOT EXISTS due_nodes ON nodes(due);
             CREATE INDEX IF NOT EXISTS last_seen_nodes ON nodes(last_seen);
         """)
+        if "quality" not in {r[1] for r in self.db.execute("PRAGMA table_info(nodes)")}:
+            self.db.execute("ALTER TABLE nodes ADD COLUMN quality REAL NOT NULL DEFAULT 0.5")
         self.db.executemany("INSERT OR IGNORE INTO coverage(region) VALUES(?)", ((i,) for i in range(256)))
         self.db.commit()
         self.maintenance = 0
         self.commit_at = 0
-        self.turn = 0
+        self.turn = {4:0, 6:0, None:0}
         self.checked_hour = None
         self.explore = False
 
@@ -130,13 +132,12 @@ class NodePool:
 
     def pick(self, family=None):
         # 40% quality, 30% unseen, 20% undersampled, 10% random.
-        strategy = (0, 1, 2, 0, 1, 0, 2, 1, 0, 3)[self.turn % 10]
+        turn = self.turn[family]
+        strategy = (0, 1, 2, 0, 1, 0, 2, 1, 0, 3)[turn % 10]
         if self.explore and strategy == 0:
-            strategy = 2 if self.turn % 2 else 1
-        self.turn += 1
+            strategy = 2 if turn % 2 else 1
         order = (
-            """(n.replies+1.0)/(n.requests+2) * (n.novel+1.0)/(n.samples+2)
-                / (1+n.failures+n.latency/10) DESC""",
+            "n.quality DESC",
             "(n.requests=0) DESC, n.first_seen",
             "c.replies, n.requests",
             "random()",
@@ -144,10 +145,13 @@ class NodePool:
         row = self.db.execute(f"""SELECT ip,port FROM nodes n JOIN coverage c USING(region)
             WHERE n.due<=? AND (? IS NULL OR n.family=?)
             ORDER BY {order}, n.sampled LIMIT 1""", (self.clock(), family, family)).fetchone()
-        return tuple(row) if row else None
+        if row:
+            self.turn[family] += 1
+            return tuple(row)
+        return None
 
     def failed(self, ep):
-        self.db.execute("""UPDATE nodes SET failures=failures+1,
+        self.db.execute("""UPDATE nodes SET failures=failures+1,quality=quality*.7,
             due=max(due,? + min(86400,3600*(1 << min(failures,5))))
             WHERE ip=? AND port=?""", (self.clock(), *ep))
 
@@ -160,8 +164,8 @@ class NodePool:
     def replied(self, ep, delay, count, novel=0, latency=0):
         now = self.clock()
         self.db.execute("""UPDATE nodes SET due=?,last_seen=?,replies=replies+1,
-            failures=0,samples=samples+?,novel=novel+?,latency=? WHERE ip=? AND port=?""",
-            (now+delay, now, count, novel, latency, *ep))
+            failures=0,samples=samples+?,novel=novel+?,latency=?,quality=quality*.7+? WHERE ip=? AND port=?""",
+            (now+delay, now, count, novel, latency, .3*novel/max(1,count)/(1+latency/10), *ep))
         self.db.commit()
 
     def close(self):

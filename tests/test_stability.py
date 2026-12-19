@@ -115,3 +115,22 @@ class Stability(unittest.TestCase):
             self.assertTrue(app.cache_store.contains(d,"bc"*20))
             app.cache_store.cleanup(d,10**11)
             self.assertFalse(app.cache_store.contains(d,"bc"*20))
+
+    def test_local_load_and_peer_health_are_independent(self):
+        pool = app.NodePool(":memory:")
+        self.addCleanup(pool.close)
+        sampler = app.Sampler(15,pool)
+        ep = ("8.8.8.8", 6000)
+        pool.observe(ep,"aa"*20)
+        for _ in range(10):
+            self.assertIsNone(pool.pick(6))
+            sampler.outcome(False)
+        self.assertEqual(pool.turn[6],0)
+        self.assertEqual(sampler.interval,15)
+        pool.replied(ep,0,20,20)
+        pool.failed(ep)
+        self.assertLess(pool.db.execute("SELECT quality FROM nodes").fetchone()[0],.5)
+        sampler.tune(None,True)
+        self.assertEqual(sampler.interval,15)
+        sampler.tune(None,True)
+        self.assertGreater(sampler.interval,15)

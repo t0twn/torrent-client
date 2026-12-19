@@ -1148,6 +1148,7 @@ class Sampler:
         self.window = [0, 0, 0, 0]
         self.auto = bool(env_int("SNIFF_AUTO_TUNE", 1))
         self.pressure = False
+        self.pressure_windows = 0
         self.requests = self.replies = self.timeouts = 0
         self.families = []
         self.family_cursor = 0
@@ -1164,8 +1165,10 @@ class Sampler:
         if len(self.outcomes) < 10:
             return
         rate = sum(ok for ok, _ in self.outcomes) / len(self.outcomes)
+        # Unresponsive contacts lose their own score. They are not evidence
+        # of host overload. Recover to the configured rate after a poor run.
         if rate < .3:
-            self.interval = min(self.base_interval*4, self.interval*2)
+            self.interval = self.base_interval
         elif rate > .7 and any(n for _, n in self.outcomes):
             self.interval = max(5, self.interval*.8)
         self.outcomes.clear()
@@ -1175,11 +1178,12 @@ class Sampler:
             return
         if state is not None:
             self.pool.explore = state == "low_yield"
-        if overloaded:
+        self.pressure_windows = self.pressure_windows+1 if overloaded else 0
+        if overloaded and self.pressure_windows >= 2:
             self.pressure = True
             self.interval = min(self.base_interval*4, max(self.base_interval, self.interval*1.5))
             self.outcomes.clear()
-        elif self.pressure:
+        elif not overloaded and self.pressure:
             self.interval = max(self.base_interval, self.interval*.8)
             self.pressure = self.interval > self.base_interval
 
@@ -1918,7 +1922,8 @@ def _drive_sniff_scheduler(now):
         logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in storage.items()))
         if HISTORY is not None:
             busy = (snapshot["queued"] >= scheduler.config.max_queue_size*.8
-                    or storage["lookup_drop"] or storage["failed"] or storage["lookup_error"])
+                    or HISTORY.commands.qsize() >= HISTORY.commands.maxsize*.8
+                    or (DELIVERY is not None and DELIVERY.paused))
             HISTORY.submit("window", storage, snapshot, busy, control=True)
 
 
