@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import os
+import ipaddress
+from cachetools import TTLCache
 import sys
 import time
 import atexit
@@ -765,7 +767,6 @@ def init_settings():
         | lt.alert.category_t.storage_notification
         | lt.alert.category_t.status_notification
         | lt.alert.category_t.dht_notification
-        | lt.alert.category_t.dht_log_notification
     )
     settings = {
         'user_agent': 'python_client/' + lt.__version__,
@@ -1102,12 +1103,40 @@ def cache_cleanup_loop():
         cleanup_old_cache_files()
 
 
+PEERS = TTLCache(maxsize=4096, ttl=180)
+
+
+def public_endpoint(ip, port):
+    try:
+        addr = ipaddress.ip_address(str(ip))
+        if (addr.is_global and not addr.is_multicast and not addr.is_reserved
+                and "%" not in str(addr) and 1 <= port <= 65535):
+            return str(addr), port
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def handle_alert_announce_peer(a):
     # sniff 模式下才根据 DHT announce 添加种子
     if OPTIONS.download_mode:
         return
 
-    if not isinstance(a, lt.dht_pkt_alert):
+    # Native incoming alerts provide the resolved port, including implied_port.
+    if isinstance(a, getattr(lt, "dht_announce_alert", ())):
+        key = str(a.info_hash)
+        endpoint = public_endpoint(a.ip, a.port)
+        if endpoint:
+            peers = PEERS.get(key, ())
+            if endpoint not in peers:
+                PEERS[key] = (endpoint, *peers[:3])
+            handle = SNIFF_SCHEDULER.handle_for(key) if SNIFF_SCHEDULER else None
+            if handle is not None and endpoint not in peers:
+                connect_source(handle, endpoint)
+        return discover(key, 3 if endpoint else 2)
+    if isinstance(a, getattr(lt, "dht_get_peers_alert", ())):
+        return discover(str(a.info_hash), 0)
+    if hasattr(lt, "dht_announce_alert") or not isinstance(a, lt.dht_pkt_alert):
         return
 
     try:
@@ -1140,6 +1169,17 @@ def handle_alert_announce_peer(a):
             SNIFF_SCHEDULER.diagnostics.announce_peer_invalid += 1
         return
 
+    discover(info_hash, 2)
+
+
+def connect_source(handle, endpoint):
+    try:
+        handle.connect_peer(endpoint)
+    except (RuntimeError, ValueError):
+        logging.debug("announce peer unavailable")
+
+
+def discover(info_hash, priority):
     scheduler = SNIFF_SCHEDULER
     info_hash_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
     cache_exists = os.path.exists(info_hash_file)
@@ -1163,6 +1203,7 @@ def handle_alert_announce_peer(a):
         info_hash,
         cache_exists=cache_exists,
         session_known=session_known,
+        priority=4 if len(PEERS.get(info_hash, ())) > 1 else priority,
     )
 
     if admission is Admission.ADMITTED_STARTED:
@@ -1334,6 +1375,9 @@ def handle_alert_add_torrent(a):
                 # Scheduler is actively tracking OR no pending management.
                 # Let the scheduler decide.
                 verdict = scheduler.on_add_started(info_hash, handle)
+                if verdict is True:
+                    for endpoint in PEERS.pop(info_hash, ()):
+                        connect_source(handle, endpoint)
                 if verdict is False:
                     # Scheduler rejected the alert (late alert for a
                     # previous attempt that has moved on). Remove the handle
@@ -1674,6 +1718,8 @@ def main():
 
     CONSOLE = get_console()
     OPTIONS, args = parse_option()
+    if args:
+        OPTIONS.download_mode = 1
 
     # 确保 save_path 存在
     os.makedirs(OPTIONS.save_path, exist_ok=True)

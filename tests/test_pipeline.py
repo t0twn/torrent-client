@@ -68,3 +68,25 @@ class PipelineTests(unittest.TestCase):
         q.on_announce("high", priority=3, now=2)
         q.on_sync_add_failure("first", now=3)
         self.assertEqual(q.tick(now=4)[0], ["high"])
+
+    def test_incoming_sources(self):
+        from types import SimpleNamespace
+        class Announce:
+            info_hash = "c" * 40
+            ip = "8.8.8.8"
+            port = 6881
+
+        class Lookup:
+            info_hash = "d" * 40
+
+        with patch.object(app, "OPTIONS", SimpleNamespace(download_mode=0), create=True), \
+                patch.object(app, "discover") as discover, \
+                patch.object(lt, "dht_announce_alert", Announce), \
+                patch.object(lt, "dht_get_peers_alert", Lookup):
+            app.handle_alert_announce_peer(Announce())
+            discover.assert_called_with(Announce.info_hash, 3)
+            self.assertEqual(app.PEERS.pop(Announce.info_hash), (("8.8.8.8", 6881),))
+            app.handle_alert_announce_peer(Lookup())
+            discover.assert_called_with(Lookup.info_hash, 0)
+        for ip in ("127.0.0.1", "192.168.0.1", "::1", "ff02::1", "invalid"):
+            self.assertIsNone(app.public_endpoint(ip, 80))
