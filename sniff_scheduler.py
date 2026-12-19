@@ -225,6 +225,7 @@ class Diagnostics:
     add_failed_async: int = 0
     invalid_handle_alert: int = 0
 
+    acquisition_seconds: float = 0.0
     metadata_success: int = 0
     metadata_missing: int = 0
     metadata_timeout: int = 0
@@ -305,6 +306,8 @@ class Diagnostics:
             "add_failed_sync": self.add_failed_sync,
             "add_failed_async": self.add_failed_async,
             "invalid_handle_alert": self.invalid_handle_alert,
+            "avg_acquisition_ms": round(1000 * self.acquisition_seconds / max(1, self.metadata_success)),
+            "timeout_ratio": round(self.metadata_timeout / max(1, self.metadata_timeout + self.metadata_success + self.metadata_missing), 4),
             "metadata_success": self.metadata_success,
             "metadata_missing": self.metadata_missing,
             "metadata_timeout": self.metadata_timeout,
@@ -349,6 +352,7 @@ class Diagnostics:
         self.add_failed_async = 0
         self.invalid_handle_alert = 0
 
+        self.acquisition_seconds = 0.0
         self.metadata_success = 0
         self.metadata_missing = 0
         self.metadata_timeout = 0
@@ -1044,6 +1048,7 @@ class SniffScheduler:
         candidate.persisting_job_id = self._persisting_job_counter
         candidate.handle = None
         candidate.handle_generation = 0
+        self.diagnostics.acquisition_seconds += max(0, now - candidate.started_at)
         self.diagnostics.metadata_success += 1
         return candidate.persisting_job_id
 

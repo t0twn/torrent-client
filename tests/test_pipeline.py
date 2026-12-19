@@ -47,3 +47,16 @@ class PipelineTests(unittest.TestCase):
                 patch.object(lt, "create_torrent"), patch.object(app, "save_torrent_db_object", return_value=None):
             self.assertFalse(app.persist_torrent_metadata(None, "abc"))
             self.assertFalse(os.listdir(path))
+
+    def test_metrics_reset(self):
+        m = app.StorageMetrics()
+        m.record("created", 3)
+        m.record("skipped")
+        m.record(None)
+        self.assertEqual(m.consume(), dict(created=3, skipped=1, failed=1, duplicate_ratio=.25))
+        self.assertEqual(m.consume()["created"], 0)
+        q = SniffScheduler(SniffSchedulerConfig())
+        q.on_announce("a", now=1)
+        q.on_metadata_received("a", now=3)
+        self.assertEqual(q.diagnostics.consume()["avg_acquisition_ms"], 2000)
+        self.assertEqual(q.diagnostics.consume()["avg_acquisition_ms"], 0)

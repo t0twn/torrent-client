@@ -355,6 +355,26 @@ def assemble_torrent_db_object(torrent_info):
     return torrent
 
 
+class StorageMetrics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.counts = dict(created=0, skipped=0, failed=0)
+
+    def record(self, status, count=1):
+        with self.lock:
+            self.counts[status or "failed"] += count
+
+    def consume(self):
+        with self.lock:
+            result = self.counts.copy()
+            self.counts = dict.fromkeys(result, 0)
+        result["duplicate_ratio"] = round(result["skipped"] / max(1, result["created"] + result["skipped"]), 4)
+        return result
+
+
+STORAGE_METRICS = StorageMetrics()
+
+
 def save_torrent_db_object(torrent):
     try:
         torrent_db_object = assemble_torrent_db_object(torrent)
@@ -880,7 +900,9 @@ def persist_torrent_metadata(torrent_file, info_hash):
     try:
         torrent_obj = lt.create_torrent(torrent_file)
         os.makedirs(TORRENT_DIR, exist_ok=True)
-        if not save_torrent_db_object(torrent_file):
+        status = save_torrent_db_object(torrent_file)
+        STORAGE_METRICS.record(status)
+        if not status:
             return False
 
         cache_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
@@ -1525,7 +1547,8 @@ def _drive_sniff_scheduler(now):
     LATE_HANDLE_REMOVAL_RETRIES.clear()
     LATE_HANDLE_REMOVAL_RETRIES.extend(remaining_retries)
 
-    scheduler.maybe_emit_diagnostics(now=now)
+    if scheduler.maybe_emit_diagnostics(now=now):
+        logging.info("sniff-storage %s", " ".join(f"{k}={v}" for k, v in STORAGE_METRICS.consume().items()))
 
 
 def alert_handle():
