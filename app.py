@@ -1382,7 +1382,7 @@ def discover(info_hash, priority, endpoint=None):
             and SNIFF_SCHEDULER.state_of(info_hash) in (None, CandidateState.COOLDOWN)
             and not SNIFF_SCHEDULER.cooldowns.is_blocked(info_hash, time.monotonic())
             and not os.path.exists(os.path.join(TORRENT_DIR, info_hash + ".torrent"))):
-        if DELIVERY.token and len(DELIVERY.waiting) + SNIFF_SCHEDULER.queued_count() >= SNIFF_SCHEDULER.config.max_queue_size:
+        if DELIVERY.token and priority < 2 and len(DELIVERY.waiting) + SNIFF_SCHEDULER.queued_count() >= SNIFF_SCHEDULER.config.max_queue_size:
             STORAGE_METRICS.record("lookup_drop")
             return
         DELIVERY.submit(info_hash, priority)

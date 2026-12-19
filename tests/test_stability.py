@@ -83,3 +83,18 @@ class Stability(unittest.TestCase):
         http.post.return_value.json.return_value = dict(status="skipped", info_hash="b")
         out.flush(http)
         self.assertEqual(out.refresh_pressure()[0],1)
+
+    def test_preemption_and_state_indexes(self):
+        q = SniffScheduler(SniffSchedulerConfig(max_queue_size=2, max_concurrent_acquisitions=1))
+        for key in ("active", "old", "young"):
+            q.on_announce(key, priority=0, now=0)
+        self.assertEqual(q.on_announce("hot", priority=5, now=1), Admission.ADMITTED_QUEUED)
+        self.assertEqual(q.diagnostics.queue_evictions,1)
+        self.assertIsNone(q.state_of("young"))
+        self.assertEqual(q.queued_count(),2)
+        job = q.on_metadata_received("active",now=2)
+        self.assertEqual((q.in_flight_count(),q.persisting_count()),(0,1))
+        self.assertEqual(q.tick(now=3)[0],["hot"])
+        q.enqueue_persist_result("active",True,job)
+        q.drain_persist_results(now=4)
+        self.assertEqual((q.in_flight_count(),q.persisting_count()),(1,0))

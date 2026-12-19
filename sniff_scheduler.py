@@ -614,6 +614,9 @@ class SniffScheduler:
         self.cooldowns = CooldownRegistry(config, self.diagnostics, clock=clock)
 
         self._candidates: Dict[str, _Candidate] = {}
+        self._running = {}
+        self._writing = {}
+        self._sweep_at = 0.0
         self._queue: Deque[str] = deque()
         self._start_times: Deque[float] = deque()
         # Keyed by (info_hash, job_id): the worker may report a result
@@ -679,20 +682,17 @@ class SniffScheduler:
         )
 
     def queued_count(self) -> int:
-        return sum(
-            1 for c in self._candidates.values() if c.state is CandidateState.QUEUED
-        )
+        return len(self._queue)
 
     def in_flight_count(self) -> int:
-        return sum(
-            1 for c in self._candidates.values()
-            if c.state in (CandidateState.IN_FLIGHT, CandidateState.PENDING_REMOVAL)
-        )
+        return len(self._running)
 
     def persisting_count(self) -> int:
-        return sum(
-            1 for c in self._candidates.values() if c.state is CandidateState.PERSISTING
-        )
+        return len(self._writing)
+
+    def _rank(self, key, now):
+        c = self._candidates[key]
+        return c.priority + int(max(0, now-c.enqueued_at) * 6 / self.config.queue_wait_timeout)
 
     def cooldown_count(self) -> int:
         return len(self.cooldowns)
@@ -768,6 +768,14 @@ class SniffScheduler:
             self.diagnostics.admitted_started += 1
             return Admission.ADMITTED_STARTED
 
+        if self._queue_full() and priority > 0:
+            # Only waiting work can be displaced. Stable ties protect older tasks.
+            victim = min(reversed(self._queue), key=lambda k: self._rank(k, now))
+            if priority > self._rank(victim, now):
+                self._queue.remove(victim)
+                self._clear_candidate(victim)
+                self.cooldowns.record_failure(victim, now, override_delay=self.config.queue_drop_cooldown_seconds)
+                self.diagnostics.queue_evictions += 1
         if self._queue_full():
             self.diagnostics.drop_queue_full += 1
             # Apply a short cooldown so the same hash doesn't immediately
@@ -854,12 +862,15 @@ class SniffScheduler:
             candidate.started_at = now
             candidate.handle = None
             candidate.handle_generation = 0
+        self._running[info_hash] = candidate
         candidate.attempts += 1
         self._start_times.append(now)
         self.diagnostics.add_started += 1
         return True
 
     def _clear_candidate(self, info_hash: str) -> None:
+        self._running.pop(info_hash, None)
+        self._writing.pop(info_hash, None)
         self._candidates.pop(info_hash, None)
 
     def _touch_candidate_cooldown(self, info_hash: str, *, now: float) -> None:
@@ -1052,6 +1063,8 @@ class SniffScheduler:
             self.diagnostics.late_alert_ignored += 1
             return None
         self._persisting_job_counter += 1
+        self._running.pop(info_hash, None)
+        self._writing[info_hash] = candidate
         candidate.state = CandidateState.PERSISTING
         candidate.persisting_at = now
         candidate.persisting_job_id = self._persisting_job_counter
@@ -1262,7 +1275,9 @@ class SniffScheduler:
         """
 
         now = self.clock() if now is None else now
-        self._sweep_orphan_cooldowns()
+        if now >= self._sweep_at:
+            self._sweep_orphan_cooldowns()
+            self._sweep_at = now + 5
         self._expire_queue_waits(
             now, cache_exists=cache_exists, session_known=session_known
         )
@@ -1296,7 +1311,7 @@ class SniffScheduler:
         """Recover PERSISTING candidates stuck past ``persist_timeout``."""
 
         timeout = self.config.persist_timeout
-        for info_hash, candidate in list(self._candidates.items()):
+        for info_hash, candidate in list(self._writing.items()):
             if candidate.state is not CandidateState.PERSISTING:
                 continue
             if candidate.persisting_at is None:
@@ -1309,7 +1324,7 @@ class SniffScheduler:
         timeout = self.config.acquisition_timeout
         hard_timeout = self.config.no_handle_hard_timeout
         result: List[Tuple[str, Any]] = []
-        for info_hash, candidate in list(self._candidates.items()):
+        for info_hash, candidate in list(self._running.items()):
             # Return previously-timed-out candidates whose removal hasn't
             # been acknowledged yet (retry path for F1).
             if candidate.state is CandidateState.PENDING_REMOVAL:
@@ -1358,7 +1373,7 @@ class SniffScheduler:
 
     def reconcile_missing(self, now, inventory):
         """Only release after two successful, separated native session snapshots."""
-        pending = [c for c in self._candidates.values()
+        pending = [c for c in self._running.values()
                    if c.state is CandidateState.IN_FLIGHT and c.handle is None
                    and c.add_torrent_called_at is not None
                    and now-c.add_torrent_called_at >= min(15, self.config.acquisition_timeout)
@@ -1422,9 +1437,7 @@ class SniffScheduler:
                 continue
             survivors.append(info_hash)
         # Stable ordering within each priority, with age credit to avoid starvation.
-        self._queue = deque(sorted(survivors, key=lambda key:
-            self._candidates[key].priority + int((now - self._candidates[key].enqueued_at) * 5 / timeout),
-            reverse=True))
+        self._queue = deque(sorted(survivors, key=lambda key: self._rank(key, now), reverse=True))
 
     def _promote_queued(
         self,
@@ -1491,6 +1504,8 @@ class SniffScheduler:
         if cancel_handle and candidate is not None and candidate.handle is not None:
             candidate.handle = None
             candidate.handle_generation = 0
+        self._running.pop(info_hash, None)
+        self._writing.pop(info_hash, None)
         self.cooldowns.record_failure(info_hash, now)
         if candidate is not None:
             candidate.state = CandidateState.COOLDOWN
