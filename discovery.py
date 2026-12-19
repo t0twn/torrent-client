@@ -1,4 +1,5 @@
 """Single-writer BEP 51 routing history. All timestamps on disk are Unix seconds."""
+import hashlib
 import os
 import sqlite3
 import time
@@ -12,6 +13,11 @@ class NodePool:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS observations(
+                hash TEXT PRIMARY KEY, first_seen_at INTEGER, last_seen_at INTEGER,
+                discovery_source TEXT, announce_count INTEGER, unique_peer_count INTEGER,
+                peer_tags BLOB, creation_date INTEGER, likely_recent INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS observed_time ON observations(last_seen_at);
             CREATE TABLE IF NOT EXISTS coverage(
                 region INTEGER PRIMARY KEY, last_visit REAL DEFAULT 0,
                 visits INTEGER DEFAULT 0, replies INTEGER DEFAULT 0,
@@ -51,10 +57,46 @@ class NodePool:
                 SELECT rowid FROM nodes ORDER BY last_seen DESC LIMIT -1 OFFSET ?)""", (self.limit,))
             self.db.execute("DELETE FROM seen WHERE stamp<?", (now-86400,))
             self.db.execute("DELETE FROM seen WHERE rowid IN (SELECT rowid FROM seen ORDER BY stamp DESC LIMIT -1 OFFSET 250000)")
+            self.db.execute("DELETE FROM observations WHERE last_seen_at<?", (now-7*86400,))
+            self.db.execute("""DELETE FROM observations WHERE rowid IN (
+                SELECT rowid FROM observations ORDER BY last_seen_at DESC LIMIT -1 OFFSET 250000)""")
             self.maintenance = now + 60
         if now >= self.commit_at:
             self.db.commit()
             self.commit_at = now + 5
+
+    def observe_hash(self, key, priority, endpoint=None):
+        """Record local recency, never treat first observation as proof of release."""
+        now = int(self.clock())
+        source = ("get_peers", "sample", "announce", "announce")[priority]
+        previous = self.db.execute("SELECT * FROM observations WHERE hash=?", (key,)).fetchone()
+        first = previous["first_seen_at"] if previous else now
+        peers = previous["peer_tags"] if previous else b""
+        if endpoint and len(peers) < 8*32:
+            # Per-torrent tags cannot link an endpoint across torrents.
+            tag = hashlib.blake2b(repr(endpoint).encode(), key=bytes.fromhex(key), digest_size=8).digest()
+            if all(peers[i:i+8] != tag for i in range(0, len(peers), 8)):
+                peers += tag
+        count = len(peers)//8
+        self.db.execute("""INSERT INTO observations
+            (hash,first_seen_at,last_seen_at,discovery_source,announce_count,unique_peer_count,peer_tags)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET
+            last_seen_at=excluded.last_seen_at,announce_count=announce_count+excluded.announce_count,
+            unique_peer_count=excluded.unique_peer_count,peer_tags=excluded.peer_tags""",
+            (key, first, now, source, int(priority >= 2), count, peers))
+        if 0 <= now-first <= 600 and priority >= 2:
+            return 5 if count >= 2 else priority + 1
+        return priority
+
+    def classify(self, key, created):
+        now = int(self.clock())
+        row = self.db.execute("SELECT * FROM observations WHERE hash=?", (key,)).fetchone()
+        if not row:
+            return
+        recent = bool(created and 0 <= now-created <= 86400)
+        probable = recent and 0 <= now-row["first_seen_at"] <= 3600 and row["unique_peer_count"] >= 2
+        self.db.execute("UPDATE observations SET creation_date=?,likely_recent=? WHERE hash=?",
+                        (created or None, int(probable), key))
 
     def target(self, assigned=None):
         # Change the traversal prefix, leaving the remaining 152 bits random.

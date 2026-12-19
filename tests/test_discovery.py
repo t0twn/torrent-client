@@ -148,3 +148,21 @@ class Discovery(unittest.TestCase):
         self.assertEqual({pool.target(region.current(120))[0] for _ in range(10)}, {42,201})
         self.assertIsNone(region.current(191))
         self.assertFalse(http.post.call_args.kwargs["allow_redirects"])
+
+    def test_recent_release_is_a_heuristic(self):
+        now = [200000]
+        pool = app.NodePool(":memory:", clock=lambda: now[0])
+        self.addCleanup(pool.close)
+        key = "aa"*20
+        pool.observe_hash(key, 1)
+        for _ in range(3):
+            pool.observe_hash(key, 3, ("8.8.8.8", 6881))
+        self.assertEqual(pool.observe_hash(key, 3, ("8.8.4.4", 6881)), 5)
+        for created, expected in [(0,0), (1,0), (200010,0), (199900,1)]:
+            pool.classify(key, created)
+            row = pool.db.execute("SELECT * FROM observations").fetchone()
+            self.assertEqual(row["likely_recent"], expected)
+            self.assertEqual((row["discovery_source"],row["announce_count"],row["unique_peer_count"]),
+                             ("sample",4,2))
+        now[0] += 700
+        self.assertEqual(pool.observe_hash(key, 3), 3)

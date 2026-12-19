@@ -1048,6 +1048,12 @@ def handle_alert_metadata_received(a):
         # proceed with legacy persistence.
     # If no scheduler, also proceed with legacy persistence.
 
+    if HISTORY is not None:
+        try:
+            created = torrent_file.creation_date()
+        except (RuntimeError, AttributeError, OverflowError):
+            created = None
+        HISTORY.classify(info_hash, created)
     queued = False
     if not TORRENTS.put(info_hash, None):
         logging.warning("torrent capacity reached, dropping metadata")
@@ -1259,6 +1265,7 @@ class Sampler:
 
 
 SAMPLER = None
+HISTORY = None
 
 
 def handle_alert_announce_peer(a):
@@ -1277,7 +1284,7 @@ def handle_alert_announce_peer(a):
             handle = SNIFF_SCHEDULER.handle_for(key) if SNIFF_SCHEDULER else None
             if handle is not None and endpoint not in peers:
                 connect_source(handle, endpoint)
-        return discover(key, 3 if endpoint else 2)
+        return discover(key, 3 if endpoint else 2, endpoint)
     if isinstance(a, getattr(lt, "dht_get_peers_alert", ())):
         return discover(str(a.info_hash), 0)
     if hasattr(lt, "dht_announce_alert") or not isinstance(a, lt.dht_pkt_alert):
@@ -1323,7 +1330,9 @@ def connect_source(handle, endpoint):
         logging.debug("announce peer unavailable")
 
 
-def discover(info_hash, priority):
+def discover(info_hash, priority, endpoint=None):
+    if HISTORY is not None:
+        priority = HISTORY.observe_hash(info_hash, priority, endpoint)
     if (DELIVERY is not None and info_hash not in TORRENTS
             and info_hash not in LIVE_HANDLES
             and SNIFF_SCHEDULER.state_of(info_hash) in (None, CandidateState.COOLDOWN)
@@ -1361,7 +1370,7 @@ def admit(info_hash, priority):
         info_hash,
         cache_exists=cache_exists,
         session_known=session_known,
-        priority=4 if len(PEERS.get(info_hash, ())) > 1 else priority,
+        priority=max(4, priority) if len(PEERS.get(info_hash, ())) > 1 else priority,
     )
 
     if admission is Admission.ADMITTED_STARTED:
@@ -1776,6 +1785,8 @@ def alert_handle():
         handle_alerts()
         if SAMPLER is not None:
             SAMPLER.tick(SESSION, now)
+        elif HISTORY is not None:
+            HISTORY.maintain()
         if MANAGEMENT_DISPATCHER:
             MANAGEMENT_DISPATCHER.drain()
         _drive_sniff_scheduler(now)
@@ -2011,12 +2022,14 @@ def main():
             logging.error("invalid sniff scheduler configuration: %s", exc)
             raise SystemExit(2) from exc
 
-    global SAMPLER
+    global SAMPLER, HISTORY
     sample_interval = env_int("SNIFF_SAMPLE_INTERVAL", 15)
-    if not OPTIONS.download_mode and OPTIONS.enable_dht and sample_interval > 0:
+    if not OPTIONS.download_mode and OPTIONS.enable_dht:
         os.makedirs(TORRENT_DIR, exist_ok=True)
         pool = NodePool(os.path.join(TORRENT_DIR, "discovery.sqlite3"), env_int("SNIFF_NODE_LIMIT", 50000))
-        SAMPLER = Sampler(sample_interval, pool)
+        HISTORY = pool
+        if sample_interval > 0:
+            SAMPLER = Sampler(sample_interval, pool)
         atexit.register(pool.close)
 
     global DELIVERY

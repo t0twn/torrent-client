@@ -84,7 +84,7 @@ class PipelineTests(unittest.TestCase):
                 patch.object(lt, "dht_announce_alert", Announce), \
                 patch.object(lt, "dht_get_peers_alert", Lookup):
             app.handle_alert_announce_peer(Announce())
-            discover.assert_called_with(Announce.info_hash, 3)
+            discover.assert_called_with(Announce.info_hash, 3, (Announce.ip, Announce.port))
             self.assertEqual(app.PEERS.pop(Announce.info_hash), (("8.8.8.8", 6881),))
             app.handle_alert_announce_peer(Lookup())
             discover.assert_called_with(Lookup.info_hash, 0)
