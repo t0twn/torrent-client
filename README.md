@@ -67,23 +67,23 @@ Supported scheduler environment settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `SNIFF_MAX_QUEUE` | `64` | Maximum candidates waiting for an in-flight slot |
-| `SNIFF_MAX_IN_FLIGHT` | `4` | Maximum concurrent metadata acquisitions |
-| `SNIFF_MAX_STARTS_PER_SECOND` | `1.0` | Maximum new acquisitions started per rate window |
+| `SNIFF_MAX_QUEUE` | `256` | Maximum candidates waiting for an in-flight slot |
+| `SNIFF_MAX_IN_FLIGHT` | `16` | Maximum concurrent metadata acquisitions |
+| `SNIFF_MAX_STARTS_PER_SECOND` | `4.0` | Maximum new acquisitions started per rate window |
 | `SNIFF_START_RATE_WINDOW` | `1.0` | Rate window in seconds |
-| `SNIFF_ACQUISITION_TIMEOUT` | `120.0` | Seconds before an in-flight acquisition (with handle) is timed out |
+| `SNIFF_ACQUISITION_TIMEOUT` | `60.0` | Seconds before an in-flight acquisition (with handle) is timed out |
 | `SNIFF_NO_HANDLE_HARD_TIMEOUT` | `3600.0` | Seconds before a no-handle in-flight candidate gives up. See "Capability gap" below. |
-| `SNIFF_QUEUE_WAIT_TIMEOUT` | `300.0` | Seconds a candidate may wait in queue before cooldown |
+| `SNIFF_QUEUE_WAIT_TIMEOUT` | `120.0` | Seconds a candidate may wait in queue before cooldown |
 | `SNIFF_PERSIST_TIMEOUT` | `600.0` | Seconds a PERSISTING candidate waits before recovery timeout |
 | `SNIFF_COOLDOWN_BASE` | `30.0` | Initial retry delay after failure (seconds) |
 | `SNIFF_COOLDOWN_MAX` | `3600.0` | Maximum retry delay (seconds) |
 | `SNIFF_COOLDOWN_MULTIPLIER` | `2.0` | Exponential backoff multiplier |
 | `SNIFF_COOLDOWN_JITTER` | `0.25` | ±fraction of random jitter applied to each delay |
-| `SNIFF_MAX_COOLDOWNS` | `512` | Maximum distinct hashes tracked in cooldown registry |
+| `SNIFF_MAX_COOLDOWNS` | `4096` | Maximum distinct hashes tracked in cooldown registry |
 | `SNIFF_COOLDOWN_TTL` | `7200.0` | Seconds before a cooldown entry expires |
 | `SNIFF_DIAGNOSTICS_INTERVAL` | `60.0` | Seconds between aggregate log lines |
 | `SNIFF_DISTINCT_HASH_BUDGET` | `256` | Distinct hash tracking budget per diagnostics window |
-| `SNIFF_MAX_CANDIDATES` | `2048` | Total cap on scheduler candidate records (queued + in-flight + cooldown) |
+| `SNIFF_MAX_CANDIDATES` | `8192` | Total cap on scheduler candidate records (queued + in-flight + cooldown) |
 | `SNIFF_QUEUE_DROP_COOLDOWN` | `30.0` | Seconds of bounded overload suppression after a queue-full drop |
 
 All values must be positive. Invalid values fail fast at startup with a clear error message.
@@ -171,7 +171,7 @@ The scheduler does not enforce a byte budget itself; the counters above provide 
 
 - **Measurement point.** Use host / container network counters: `ip -s link` on the host NIC, or the orchestrator's pod/container network accounting (Kubernetes `container_network_receive_bytes_total` / `container_network_transmit_bytes_total` via cAdvisor, or the cloud provider's per-instance network metrics). cgroup v2 does not currently expose per-cgroup network byte counters — `io.stat` measures block I/O and `memory.current` measures memory, neither of which is network traffic. Do not derive bytes from `announce_peer_received` or `admitted_started`.
 - **Window.** Rolling 1-hour and 24-hour windows evaluated in the alert loop's diagnostics tick. The scheduler records `admitted_started` per window; the deployment layer records bytes per window.
-- **Stopping new starts.** When the rolling window exceeds the configured budget, a future flag could set `SNIFF_MAX_STARTS_PER_SECOND=0` and let in-flight acquisitions finish naturally. In-flight tasks at that point are **not** aborted: they complete normally and their results are still persisted.
+- **Stopping new starts.** When the rolling window exceeds the configured budget, a future flag could set `SNIFF_MAX_STARTS_PER_SECOND=4.0` and let in-flight acquisitions finish naturally. In-flight tasks at that point are **not** aborted: they complete normally and their results are still persisted.
 - **Restart continuity.** Budget counters are not durable. After restart, the window resets. The `.torrent` cache continues to suppress reacquisition of cached hashes regardless of budget.
 - **Overage recording.** Each window that exceeds its budget emits a one-line `sniff-budget` log with the measured value, the limit, and the window length. No automatic enforcement occurs in this release.
 - **No production baseline.** This policy is unvalidated against production traffic. Operators should measure with the `sniff-scheduler` counters and host RX/TX counters for at least 24 hours before setting limits.

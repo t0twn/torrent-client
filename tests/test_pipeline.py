@@ -60,3 +60,11 @@ class PipelineTests(unittest.TestCase):
         q.on_metadata_received("a", now=3)
         self.assertEqual(q.diagnostics.consume()["avg_acquisition_ms"], 2000)
         self.assertEqual(q.diagnostics.consume()["avg_acquisition_ms"], 0)
+
+    def test_priority(self):
+        q = SniffScheduler(SniffSchedulerConfig(max_concurrent_acquisitions=1))
+        q.on_announce("first", now=0)
+        q.on_announce("low", priority=1, now=1)
+        q.on_announce("high", priority=3, now=2)
+        q.on_sync_add_failure("first", now=3)
+        self.assertEqual(q.tick(now=4)[0], ["high"])

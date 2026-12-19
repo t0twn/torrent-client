@@ -138,7 +138,7 @@ URL_TRACKER_LIST = os.getenv(
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
 )
 RESUME_SAVE_TIMEOUT = env_int("RESUME_SAVE_TIMEOUT", 30)
-METADATA_QUEUE_SIZE = env_int("METADATA_QUEUE_SIZE", 20)
+METADATA_QUEUE_SIZE = env_int("METADATA_QUEUE_SIZE", 128)
 METADATA_DRAIN_TIMEOUT = env_int("METADATA_DRAIN_TIMEOUT", 30)
 MAX_TORRENTS = env_int("MAX_TORRENTS", 100)
 TORRENT_TTL = env_int("TORRENT_TTL", 600)

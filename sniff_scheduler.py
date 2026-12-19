@@ -98,11 +98,11 @@ class SniffSchedulerConfig:
     meaning.
     """
 
-    max_queue_size: int = 64
-    max_concurrent_acquisitions: int = 4
-    max_starts_per_second: float = 1.0
+    max_queue_size: int = 256
+    max_concurrent_acquisitions: int = 16
+    max_starts_per_second: float = 4.0
     start_rate_window: float = 1.0
-    acquisition_timeout: float = 120.0
+    acquisition_timeout: float = 60.0
     # Hard timeout for candidates that never received a handle. This is
     # much longer than acquisition_timeout to preserve the physical
     # concurrency bound: a slot stays occupied until either the
@@ -116,17 +116,17 @@ class SniffSchedulerConfig:
     # same-hash attempt from starting while a stale alert could claim it.
     # See README for the full capability-gap discussion.
     no_handle_hard_timeout: float = 3600.0
-    queue_wait_timeout: float = 300.0
+    queue_wait_timeout: float = 120.0
     persist_timeout: float = 600.0
     cooldown_base_seconds: float = 30.0
     cooldown_max_seconds: float = 3600.0
     cooldown_multiplier: float = 2.0
     cooldown_jitter: float = 0.25
-    max_cooldown_entries: int = 512
+    max_cooldown_entries: int = 4096
     cooldown_ttl: float = 7200.0
     diagnostics_interval: float = 60.0
     distinct_hash_budget: int = 256
-    max_candidates: int = 2048
+    max_candidates: int = 8192
     queue_drop_cooldown_seconds: float = 30.0
 
     def validate(self) -> None:
@@ -165,23 +165,23 @@ def config_from_environment() -> SniffSchedulerConfig:
     """Build a config from ``SNIFF_*`` environment variables."""
 
     return SniffSchedulerConfig(
-        max_queue_size=_env_int("SNIFF_MAX_QUEUE", 64),
-        max_concurrent_acquisitions=_env_int("SNIFF_MAX_IN_FLIGHT", 4),
-        max_starts_per_second=_env_float("SNIFF_MAX_STARTS_PER_SECOND", 1.0),
+        max_queue_size=_env_int("SNIFF_MAX_QUEUE", 256),
+        max_concurrent_acquisitions=_env_int("SNIFF_MAX_IN_FLIGHT", 16),
+        max_starts_per_second=_env_float("SNIFF_MAX_STARTS_PER_SECOND", 4.0),
         start_rate_window=_env_float("SNIFF_START_RATE_WINDOW", 1.0),
-        acquisition_timeout=_env_float("SNIFF_ACQUISITION_TIMEOUT", 120.0),
+        acquisition_timeout=_env_float("SNIFF_ACQUISITION_TIMEOUT", 60.0),
         no_handle_hard_timeout=_env_float("SNIFF_NO_HANDLE_HARD_TIMEOUT", 3600.0),
-        queue_wait_timeout=_env_float("SNIFF_QUEUE_WAIT_TIMEOUT", 300.0),
+        queue_wait_timeout=_env_float("SNIFF_QUEUE_WAIT_TIMEOUT", 120.0),
         persist_timeout=_env_float("SNIFF_PERSIST_TIMEOUT", 600.0),
         cooldown_base_seconds=_env_float("SNIFF_COOLDOWN_BASE", 30.0),
         cooldown_max_seconds=_env_float("SNIFF_COOLDOWN_MAX", 3600.0),
         cooldown_multiplier=_env_float("SNIFF_COOLDOWN_MULTIPLIER", 2.0),
         cooldown_jitter=_env_float("SNIFF_COOLDOWN_JITTER", 0.25),
-        max_cooldown_entries=_env_int("SNIFF_MAX_COOLDOWNS", 512),
+        max_cooldown_entries=_env_int("SNIFF_MAX_COOLDOWNS", 4096),
         cooldown_ttl=_env_float("SNIFF_COOLDOWN_TTL", 7200.0),
         diagnostics_interval=_env_float("SNIFF_DIAGNOSTICS_INTERVAL", 60.0),
         distinct_hash_budget=_env_int("SNIFF_DISTINCT_HASH_BUDGET", 256),
-        max_candidates=_env_int("SNIFF_MAX_CANDIDATES", 2048),
+        max_candidates=_env_int("SNIFF_MAX_CANDIDATES", 8192),
         queue_drop_cooldown_seconds=_env_float("SNIFF_QUEUE_DROP_COOLDOWN", 30.0),
     )
 
@@ -538,6 +538,7 @@ class _Candidate:
     pending_removal_at: Optional[float] = None
     handle: Optional[Any] = None
     handle_generation: int = 0
+    priority: int = 0
     attempts: int = 0
     # Unique per-PERSISTING-transition identifier so a stale result from
     # an earlier attempt cannot settle the current attempt.
@@ -715,14 +716,13 @@ class SniffScheduler:
         now: Optional[float] = None,
         cache_exists: bool = False,
         session_known: bool = False,
+        priority: int = 0,
     ) -> Admission:
         """Decide what to do with a freshly parsed `announce_peer`."""
 
         now = self.clock() if now is None else now
         self.diagnostics.announce_peer_received += 1
         self.diagnostics.observe_hash(info_hash)
-        self._sweep_orphan_cooldowns()
-
         if cache_exists:
             self.diagnostics.skip_cached_file += 1
             return Admission.SKIP_CACHED
@@ -734,6 +734,7 @@ class SniffScheduler:
         existing = self._candidates.get(info_hash)
         if existing is not None:
             if existing.state is CandidateState.QUEUED:
+                existing.priority = max(existing.priority, priority)
                 self.diagnostics.skip_pending += 1
                 return Admission.SKIP_PENDING
             if existing.state is CandidateState.IN_FLIGHT:
@@ -755,7 +756,7 @@ class SniffScheduler:
             self.diagnostics.skip_cooldown += 1
             return Admission.SKIP_COOLDOWN
 
-        started = self._try_start(info_hash, now=now)
+        started = not self._queue and self._try_start(info_hash, now=now)
         if started:
             self.diagnostics.admitted_started += 1
             return Admission.ADMITTED_STARTED
@@ -779,6 +780,7 @@ class SniffScheduler:
             return Admission.DROP_QUEUE_FULL
 
         self._enqueue(info_hash, now=now)
+        self._candidates[info_hash].priority = priority
         self.diagnostics.admitted_queued += 1
         return Admission.ADMITTED_QUEUED
 
@@ -1387,7 +1389,10 @@ class SniffScheduler:
                 self._enter_cooldown(info_hash, now=now)
                 continue
             survivors.append(info_hash)
-        self._queue = survivors
+        # Stable ordering within each priority, with age credit to avoid starvation.
+        self._queue = deque(sorted(survivors, key=lambda key:
+            self._candidates[key].priority + int((now - self._candidates[key].enqueued_at) * 5 / timeout),
+            reverse=True))
 
     def _promote_queued(
         self,
