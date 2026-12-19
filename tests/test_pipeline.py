@@ -53,7 +53,7 @@ class PipelineTests(unittest.TestCase):
         m.record("created", 3)
         m.record("skipped")
         m.record(None)
-        self.assertEqual(m.consume(), dict(created=3, skipped=1, failed=1, duplicate_ratio=.25))
+        self.assertEqual(m.consume(), dict(created=3, skipped=1, failed=1, lookup_skip=0, lookup_error=0, lookup_drop=0, duplicate_ratio=.25))
         self.assertEqual(m.consume()["created"], 0)
         q = SniffScheduler(SniffSchedulerConfig())
         q.on_announce("a", now=1)
@@ -90,3 +90,30 @@ class PipelineTests(unittest.TestCase):
             discover.assert_called_with(Lookup.info_hash, 0)
         for ip in ("127.0.0.1", "192.168.0.1", "::1", "ff02::1", "invalid"):
             self.assertIsNone(app.public_endpoint(ip, 80))
+
+    def test_retry_across_restart(self):
+        import sqlite3
+        from unittest.mock import Mock
+        from requests import Timeout
+
+        with tempfile.TemporaryDirectory() as path:
+            m = app.StorageMetrics()
+            out = app.Delivery("https://example.invalid/api/torrents", path, m)
+            key = "e"*40
+            out.put(dict(info_hash=key), b"torrent")
+            http = Mock()
+            http.post.side_effect = Timeout()
+            self.assertTrue(out.flush(http))
+            self.assertFalse(os.path.exists(os.path.join(path, key+".torrent")))
+            out = app.Delivery(out.base, path, m)
+            self.assertEqual(out.lookup(http, [key]), {key})
+            self.assertFalse(out.flush(http))
+            with sqlite3.connect(out.path) as db:
+                db.execute("UPDATE pending SET due=0")
+            http.post.side_effect = None
+            http.post.return_value.status_code = 201
+            http.post.return_value.json.return_value = dict(status="created")
+            self.assertTrue(out.flush(http))
+            self.assertFalse(out.flush(http))
+            self.assertTrue(os.path.exists(os.path.join(path, key+".torrent")))
+            self.assertEqual(m.consume()["created"], 1)

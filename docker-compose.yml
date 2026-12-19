@@ -8,3 +8,8 @@ services:
       - path: ./env/override.env
         required: true
     network_mode: "host"
+    volumes:
+      - torrent-data:/app/torrent
+
+volumes:
+  torrent-data:

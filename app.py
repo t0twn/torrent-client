@@ -19,6 +19,7 @@ from typing import List, Optional
 import requests
 import libtorrent as lt
 
+from delivery import Delivery
 from management import CommandDispatcher, LiveHandles, ManagementService, start_management_server
 from sniff_scheduler import (
     Admission,
@@ -360,7 +361,7 @@ def assemble_torrent_db_object(torrent_info):
 class StorageMetrics:
     def __init__(self):
         self.lock = threading.Lock()
-        self.counts = dict(created=0, skipped=0, failed=0)
+        self.counts = dict(created=0, skipped=0, failed=0, lookup_skip=0, lookup_drop=0, lookup_error=0)
 
     def record(self, status, count=1):
         with self.lock:
@@ -375,6 +376,7 @@ class StorageMetrics:
 
 
 STORAGE_METRICS = StorageMetrics()
+DELIVERY = None
 
 
 def save_torrent_db_object(torrent):
@@ -901,6 +903,9 @@ def persist_torrent_metadata(torrent_file, info_hash):
     try:
         torrent_obj = lt.create_torrent(torrent_file)
         os.makedirs(TORRENT_DIR, exist_ok=True)
+        if DELIVERY is not None:
+            DELIVERY.put(assemble_torrent_db_object(torrent_file).to_dict(), lt.bencode(torrent_obj.generate()))
+            return True
         status = save_torrent_db_object(torrent_file)
         STORAGE_METRICS.record(status)
         if not status:
@@ -1180,6 +1185,16 @@ def connect_source(handle, endpoint):
 
 
 def discover(info_hash, priority):
+    if (DELIVERY is not None and info_hash not in TORRENTS
+            and info_hash not in LIVE_HANDLES
+            and SNIFF_SCHEDULER.state_of(info_hash) is None
+            and not os.path.exists(os.path.join(TORRENT_DIR, info_hash + ".torrent"))):
+        DELIVERY.submit(info_hash, priority)
+        return
+    admit(info_hash, priority)
+
+
+def admit(info_hash, priority):
     scheduler = SNIFF_SCHEDULER
     info_hash_file = os.path.join(TORRENT_DIR, info_hash + '.torrent')
     cache_exists = os.path.exists(info_hash_file)
@@ -1492,6 +1507,9 @@ def _drive_sniff_scheduler(now):
     scheduler = SNIFF_SCHEDULER
     if scheduler is None:
         return
+
+    if DELIVERY is not None:
+        DELIVERY.drain(admit)
 
     # Drain persist results and clean up TORRENTS on the alert-loop thread.
     completed_jobs = scheduler.drain_persist_results(now=now)
@@ -1846,6 +1864,11 @@ def main():
         except ValueError as exc:
             logging.error("invalid sniff scheduler configuration: %s", exc)
             raise SystemExit(2) from exc
+
+    global DELIVERY
+    if not OPTIONS.download_mode and not OPTIONS.use_local_storage:
+        DELIVERY = Delivery(REMOTE_STORAGE_ENDPOINT, TORRENT_DIR, STORAGE_METRICS)
+        DELIVERY.start()
 
     metadata_thread = threading.Thread(target=metadata_worker, daemon=True)
     metadata_thread.start()
