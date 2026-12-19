@@ -774,11 +774,18 @@ def init_settings():
         | lt.alert.category_t.dht_notification
         | lt.alert.category_t.dht_operation_notification
     )
+    host = OPTIONS.listen_interface
+    if ":" in host and not host.startswith("["):
+        host = "[" + host + "]"
+    interfaces = f"{host}:{OPTIONS.port}"
+    if (not getattr(OPTIONS, "download_mode", False) and host == "0.0.0.0"
+            and env_int("SNIFF_IPV6", 0) and socket.has_ipv6):
+        interfaces += f",[::]:{OPTIONS.port}"
     settings = {
         'user_agent': 'python_client/' + lt.__version__,
         'enable_dht': bool(OPTIONS.enable_dht),
         'dht_bootstrap_nodes': ",".join(BOOTSTRAP),
-        'listen_interfaces': '%s:%d' % (OPTIONS.listen_interface, OPTIONS.port),
+        'listen_interfaces': interfaces,
         'download_rate_limit': int(OPTIONS.max_download_rate),
         'upload_rate_limit': int(OPTIONS.max_upload_rate),
         'alert_mask': alert_mask,
@@ -1140,6 +1147,10 @@ class Sampler:
         self.timeout = max(5, env_int("SNIFF_SAMPLE_TIMEOUT", 20))
         self.outcomes = deque(maxlen=20)
         self.requests = self.replies = self.timeouts = 0
+        self.families = []
+        self.family_cursor = 0
+        self.health_at = 0
+        self.health = {f: dict(sent=0, replies=0, timeouts=0, samples=0, errors=0) for f in (4, 6)}
         self.refresh = self.next_query = 0
         self.nodes = TTLCache(maxsize=2048, ttl=1800)
         self.cooldown = TTLCache(maxsize=8192, ttl=86400)
@@ -1160,6 +1171,7 @@ class Sampler:
             if now-start >= self.timeout:
                 del self.pending[ep]
                 self.timeouts += 1
+                self.health[6 if ":" in ep[0] else 4]["timeouts"] += 1
                 self.pool.failed(ep)
                 self.outcome(False)
         if self.pool:
@@ -1169,23 +1181,36 @@ class Sampler:
             # libtorrent stores each local ID followed by the packed address.
             state = session.save_state().get(b"dht state", {})
             ids = state.get(b"node-id", [])
+            self.families = sorted({6 if len(raw) == 36 else 4 for raw in ids if isinstance(raw, bytes) and len(raw) in (20,24,36)})
             if not ids:
                 self.refresh = now + 5
             for raw in ids:
                 if isinstance(raw, bytes) and len(raw) in (20, 24, 36):
                     session.dht_live_nodes(lt.sha1_hash(raw[:20]))
+        if now >= self.health_at:
+            self.health_at = now + 60
+            logging.info("sniff-network families=%s v4=%s v6=%s pending=%d interval=%.1f",
+                         self.families, self.health[4], self.health[6], len(self.pending), self.interval)
         if now < self.next_query or len(self.pending) >= self.max_pending:
             return
         self.next_query = now + self.interval
         if self.pool:
-            ep = self.pool.pick()
+            ep = None
+            for _ in self.families:
+                family = self.families[self.family_cursor % len(self.families)]
+                self.family_cursor += 1
+                ep = self.pool.pick(family)
+                if ep:
+                    break
             if ep and public_endpoint(*ep):
                 self.pool.sent(ep)
                 self.pending[ep] = now
                 self.requests += 1
+                self.health[family]["sent"] += 1
                 try:
                     session.dht_sample_infohashes(ep, lt.sha1_hash(self.pool.target()))
                 except (RuntimeError, ValueError):
+                    self.health[family]["errors"] += 1
                     self.pending.pop(ep)
                     self.pool.failed(ep)
                     self.outcome(False)
@@ -1215,6 +1240,9 @@ class Sampler:
                 novel = self.pool.samples(endpoint, hashes)
                 self.pool.replied(endpoint, max(60, int(delay)), len(hashes), novel, max(0, now-start))
                 self.replies += 1
+                stats = self.health[6 if ":" in endpoint[0] else 4]
+                stats["replies"] += 1
+                stats["samples"] += len(hashes)
                 self.outcome(True, novel)
             for sample in hashes:
                 discover(sample, 1)
@@ -1858,8 +1886,7 @@ def main():
     os.makedirs(OPTIONS.save_path, exist_ok=True)
 
     # 创建 session（libtorrent 2.x 友好）
-    SESSION = lt.session()
-    SESSION.apply_settings(init_settings())
+    SESSION = lt.session(init_settings())
 
     # 创建 db engine（仅当启用本地存储）
     if OPTIONS.use_local_storage:

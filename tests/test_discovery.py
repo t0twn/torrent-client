@@ -97,7 +97,7 @@ class Discovery(unittest.TestCase):
         s = app.Sampler(15, pool)
         s.max_pending = 1
         session = Mock()
-        session.save_state.return_value = {}
+        session.save_state.return_value = {b"dht state": {b"node-id": [b"a"*24]}}
         s.tick(session, 0)
         s.tick(session, 16)
         self.assertEqual(len(s.pending), 1)
@@ -110,3 +110,29 @@ class Discovery(unittest.TestCase):
         for _ in range(150):
             s.outcome(True, 2)
         self.assertEqual(s.interval, 5)
+
+    def test_ipv4_ipv6_isolation(self):
+        pool = app.NodePool(":memory:")
+        self.addCleanup(pool.close)
+        for ip in ("8.8.8.8", "2606:4700:4700::1111"):
+            pool.observe((ip, 6881), "ab"*20)
+        s = app.Sampler(5, pool)
+        session = Mock()
+        session.save_state.return_value = {b"dht state": {b"node-id": [b"a"*24, b"b"*36]}}
+        s.tick(session, 0)
+        s.tick(session, 6)
+        self.assertEqual([s.health[f]["sent"] for f in (4, 6)], [1, 1])
+        self.assertEqual(len(s.pending), 2)
+
+    @unittest.skipUnless(socket.has_ipv6, "no IPv6 stack")
+    def test_real_dual_stack_ids(self):
+        session = lt.session(dict(enable_ip_notifier=False, enable_dht=True,
+            enable_lsd=False, enable_upnp=False, enable_natpmp=False,
+            dht_bootstrap_nodes="", listen_interfaces="127.0.0.1:0,[::1]:0"))
+        s = app.Sampler(15)
+        for i in range(20):
+            time.sleep(.03)
+            s.tick(session, i*61)
+            if s.families == [4, 6]:
+                break
+        self.assertEqual(s.families, [4, 6])
