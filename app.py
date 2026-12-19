@@ -20,6 +20,7 @@ import requests
 import libtorrent as lt
 
 from delivery import Delivery
+from discovery import NodePool
 from management import CommandDispatcher, LiveHandles, ManagementService, start_management_server
 from sniff_scheduler import (
     Admission,
@@ -1131,13 +1132,16 @@ def public_endpoint(ip, port):
 
 class Sampler:
     """BEP 51. One outbound sample at a time per interval, with bounded state."""
-    def __init__(self, interval):
+    def __init__(self, interval, pool=None):
+        self.pool = pool
         self.interval = max(5, interval)
         self.refresh = self.next_query = 0
         self.nodes = TTLCache(maxsize=2048, ttl=1800)
         self.cooldown = TTLCache(maxsize=8192, ttl=86400)
 
     def tick(self, session, now):
+        if self.pool:
+            self.pool.maintain()
         if now >= self.refresh:
             self.refresh = now + 60
             # libtorrent stores each local ID followed by the packed address.
@@ -1151,6 +1155,13 @@ class Sampler:
         if now < self.next_query:
             return
         self.next_query = now + self.interval
+        if self.pool:
+            ep = self.pool.pick()
+            if ep and public_endpoint(*ep):
+                self.pool.sent(ep)
+                self.cooldown[ep] = now + 3600
+                session.dht_sample_infohashes(ep, lt.sha1_hash(os.urandom(20)))
+            return
         while self.nodes:
             endpoint, _ = self.nodes.popitem()
             if self.cooldown.get(endpoint, 0) > now:
@@ -1170,11 +1181,15 @@ class Sampler:
             if hasattr(delay, "total_seconds"):
                 delay = delay.total_seconds()
             self.cooldown[endpoint] = now + max(60, int(delay))
+            if self.pool:
+                self.pool.replied(endpoint, max(60, int(delay)), len(alert.samples))
             for sample in list(alert.samples)[:256]:
                 discover(str(sample), 1)
         for node in alert.nodes:
             endpoint = public_endpoint(*node["endpoint"])
-            if endpoint and self.cooldown.get(endpoint, 0) <= now:
+            if endpoint and self.pool:
+                self.pool.observe(endpoint, str(node["nid"]))
+            elif endpoint and self.cooldown.get(endpoint, 0) <= now:
                 self.nodes[endpoint] = True
 
 
@@ -1935,7 +1950,10 @@ def main():
     global SAMPLER
     sample_interval = env_int("SNIFF_SAMPLE_INTERVAL", 15)
     if not OPTIONS.download_mode and OPTIONS.enable_dht and sample_interval > 0:
-        SAMPLER = Sampler(sample_interval)
+        os.makedirs(TORRENT_DIR, exist_ok=True)
+        pool = NodePool(os.path.join(TORRENT_DIR, "discovery.sqlite3"), env_int("SNIFF_NODE_LIMIT", 50000))
+        SAMPLER = Sampler(sample_interval, pool)
+        atexit.register(pool.close)
 
     global DELIVERY
     if not OPTIONS.download_mode and not OPTIONS.use_local_storage:

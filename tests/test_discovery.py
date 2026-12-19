@@ -25,7 +25,9 @@ class Discovery(unittest.TestCase):
                 dht_bootstrap_nodes="", listen_interfaces="127.0.0.1:0",
                 alert_mask=0x7fffffff))
             session.add_dht_node(node.getsockname())
-            sampler = app.Sampler(15)
+            pool = app.NodePool(":memory:")
+            self.addCleanup(pool.close)
+            sampler = app.Sampler(15, pool)
             queries = []
             with patch.object(app, "discover") as found, patch.object(
                     app, "public_endpoint", side_effect=lambda *ep: ep if ep == node.getsockname() else None):
@@ -48,3 +50,24 @@ class Discovery(unittest.TestCase):
                     sampler.tick(session, now)
             self.assertIn(b"sample_infohashes", queries)
             found.assert_called_once_with("78"*20, 1)
+
+    def test_persistent_pool(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            now = [10000]
+            pool = app.NodePool(d+"/db", 2, lambda: now[0])
+            for i in range(3):
+                now[0] += 1
+                pool.observe(("8.8.8.8", 6000+i), "ab"*20)
+            pool.maintain()
+            self.assertEqual(pool.db.execute("SELECT count(*) FROM nodes").fetchone()[0], 2)
+            ep = pool.pick()
+            pool.sent(ep)
+            pool.replied(ep, 600, 5)
+            pool.close()
+            pool = app.NodePool(d+"/db", 2, lambda: now[0])
+            self.assertNotEqual(pool.pick(), ep)
+            now[0] += 8*86400
+            pool.maintain()
+            self.assertIsNone(pool.pick())
+            pool.close()
