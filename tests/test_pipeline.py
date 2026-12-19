@@ -117,3 +117,31 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(out.flush(http))
             self.assertTrue(os.path.exists(os.path.join(path, key+".torrent")))
             self.assertEqual(m.consume()["created"], 1)
+
+    def test_sample_cooldown_and_routing(self):
+        from unittest.mock import Mock
+        class Live:
+            nodes = [{"endpoint": ("8.8.8.8", 6881)}, {"endpoint": ("127.0.0.1", 1234)}]
+
+        class Sample:
+            nodes = []
+            endpoint = ("8.8.8.8", 6881)
+            interval = 600
+            samples = [lt.sha1_hash(b"a"*20)]
+
+        with patch.object(lt, "dht_live_nodes_alert", Live), \
+                patch.object(lt, "dht_sample_infohashes_alert", Sample), \
+                patch.object(app, "discover") as discover:
+            s = app.Sampler(15)
+            session = Mock()
+            s.receive(Live(), 0)
+            s.tick(session, 1)
+            self.assertEqual(session.dht_sample_infohashes.call_args.args[0], Sample.endpoint)
+            s.receive(Sample(), 2)
+            discover.assert_called_once_with("61"*20, 1)
+            s.receive(Live(), 300)
+            s.tick(session, 301)
+            self.assertEqual(session.dht_sample_infohashes.call_count, 1)
+            s.receive(Live(), 603)
+            s.tick(session, 604)
+            self.assertEqual(session.dht_sample_infohashes.call_count, 2)

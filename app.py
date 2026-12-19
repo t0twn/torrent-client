@@ -769,6 +769,7 @@ def init_settings():
         | lt.alert.category_t.storage_notification
         | lt.alert.category_t.status_notification
         | lt.alert.category_t.dht_notification
+        | lt.alert.category_t.dht_operation_notification
     )
     settings = {
         'user_agent': 'python_client/' + lt.__version__,
@@ -1122,6 +1123,51 @@ def public_endpoint(ip, port):
     return None
 
 
+class Sampler:
+    """BEP 51. One outbound sample at a time per interval, with bounded state."""
+    def __init__(self, interval):
+        self.interval = max(5, interval)
+        self.refresh = self.next_query = 0
+        self.nodes = TTLCache(maxsize=2048, ttl=1800)
+        self.cooldown = TTLCache(maxsize=8192, ttl=86400)
+
+    def tick(self, session, now):
+        if now >= self.refresh:
+            self.refresh = now + 60
+            session.dht_live_nodes(lt.sha1_hash(os.urandom(20)))
+        if now < self.next_query:
+            return
+        self.next_query = now + self.interval
+        while self.nodes:
+            endpoint, _ = self.nodes.popitem()
+            if self.cooldown.get(endpoint, 0) > now:
+                continue
+            self.cooldown[endpoint] = now + 3600
+            session.dht_sample_infohashes(endpoint, lt.sha1_hash(os.urandom(20)))
+            break
+
+    def receive(self, alert, now):
+        if not isinstance(alert, (lt.dht_live_nodes_alert, lt.dht_sample_infohashes_alert)):
+            return
+        if isinstance(alert, lt.dht_sample_infohashes_alert):
+            endpoint = tuple(alert.endpoint)
+            if endpoint not in self.cooldown:
+                return
+            delay = alert.interval
+            if hasattr(delay, "total_seconds"):
+                delay = delay.total_seconds()
+            self.cooldown[endpoint] = now + max(60, int(delay))
+            for sample in list(alert.samples)[:256]:
+                discover(str(sample), 1)
+        for node in alert.nodes:
+            endpoint = public_endpoint(*node["endpoint"])
+            if endpoint and self.cooldown.get(endpoint, 0) <= now:
+                self.nodes[endpoint] = True
+
+
+SAMPLER = None
+
+
 def handle_alert_announce_peer(a):
     # sniff 模式下才根据 DHT announce 添加种子
     if OPTIONS.download_mode:
@@ -1449,6 +1495,8 @@ def handle_alerts():
         handle_alert_log(a)
         handle_alert_add_torrent(a)
         handle_alert_state_update(a)
+        if SAMPLER is not None:
+            SAMPLER.receive(a, time.monotonic())
         handle_alert_announce_peer(a)
         handle_alert_metadata_received(a)
 
@@ -1629,6 +1677,8 @@ def alert_handle():
             next_render = now + STATUS_RENDER_INTERVAL
 
         handle_alerts()
+        if SAMPLER is not None:
+            SAMPLER.tick(SESSION, now)
         if MANAGEMENT_DISPATCHER:
             MANAGEMENT_DISPATCHER.drain()
         _drive_sniff_scheduler(now)
@@ -1864,6 +1914,11 @@ def main():
         except ValueError as exc:
             logging.error("invalid sniff scheduler configuration: %s", exc)
             raise SystemExit(2) from exc
+
+    global SAMPLER
+    sample_interval = env_int("SNIFF_SAMPLE_INTERVAL", 15)
+    if not OPTIONS.download_mode and OPTIONS.enable_dht and sample_interval > 0:
+        SAMPLER = Sampler(sample_interval)
 
     global DELIVERY
     if not OPTIONS.download_mode and not OPTIONS.use_local_storage:
